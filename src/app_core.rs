@@ -21,6 +21,26 @@ fn default_true() -> bool {
     true
 }
 
+fn default_spike_alert_threshold_gb() -> f64 {
+    10.0
+}
+
+fn default_spike_alert_cooldown_mins() -> u32 {
+    30
+}
+
+fn default_temp_warning_c() -> i64 {
+    70
+}
+
+fn default_spare_warning_pct() -> u8 {
+    15
+}
+
+fn default_retention_days() -> u32 {
+    90
+}
+
 /// Application configuration and persistence.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
@@ -35,6 +55,32 @@ pub struct Settings {
     pub verbose_logging: bool,
     #[serde(default)]
     pub theme_mode: crate::theme::ThemeMode,
+    #[serde(default = "default_spike_alert_threshold_gb")]
+    pub spike_alert_threshold_gb: f64,
+    #[serde(default = "default_spike_alert_cooldown_mins")]
+    pub spike_alert_cooldown_mins: u32,
+    #[serde(default = "default_temp_warning_c")]
+    pub temp_warning_c: i64,
+    #[serde(default = "default_spare_warning_pct")]
+    pub spare_warning_pct: u8,
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u32,
+    #[serde(default = "default_true")]
+    pub update_check_enabled: bool,
+    #[serde(default)]
+    pub last_update_check_ts: Option<i64>,
+    #[serde(default)]
+    pub webhook_discord_url: Option<String>,
+    #[serde(default)]
+    pub webhook_telegram_token: Option<String>,
+    #[serde(default)]
+    pub webhook_telegram_chat_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub webhook_spikes: bool,
+    #[serde(default = "default_true")]
+    pub webhook_health: bool,
+    #[serde(default)]
+    pub webhook_daily_summary: bool,
 }
 
 impl Default for Settings {
@@ -47,6 +93,19 @@ impl Default for Settings {
             drives: std::collections::HashMap::new(),
             verbose_logging: false,
             theme_mode: crate::theme::ThemeMode::default(),
+            spike_alert_threshold_gb: default_spike_alert_threshold_gb(),
+            spike_alert_cooldown_mins: default_spike_alert_cooldown_mins(),
+            temp_warning_c: default_temp_warning_c(),
+            spare_warning_pct: default_spare_warning_pct(),
+            retention_days: default_retention_days(),
+            update_check_enabled: true,
+            last_update_check_ts: None,
+            webhook_discord_url: None,
+            webhook_telegram_token: None,
+            webhook_telegram_chat_id: None,
+            webhook_spikes: true,
+            webhook_health: true,
+            webhook_daily_summary: false,
         }
     }
 }
@@ -134,6 +193,17 @@ pub struct SharedState {
     pub top_processes_today: Vec<(String, u64)>,
     pub top_processes_7d: Vec<(String, u64)>,
     pub top_processes_30d: Vec<(String, u64)>,
+    pub top_folders_today: Vec<(String, u64)>,
+    pub top_folders_7d: Vec<(String, u64)>,
+    pub top_folders_30d: Vec<(String, u64)>,
+    pub hourly_writes: Vec<crate::db::HourlyWrites>,
+    pub temperature_history: Vec<crate::db::TemperaturePoint>,
+    pub alerts: Vec<crate::db::AlertRecord>,
+    pub unack_warnings: u32,
+    pub unack_critical: u32,
+    pub write_source: crate::etw::WriteSource,
+    pub etw_fallback_reason: Option<String>,
+    pub available_update: Option<crate::update_check::UpdateInfo>,
     pub latest_ssd_delta_bytes: Option<u64>,
     pub settings: Settings,
     pub data_changed: bool,
@@ -167,6 +237,17 @@ impl SharedState {
             top_processes_today: Vec::new(),
             top_processes_7d: Vec::new(),
             top_processes_30d: Vec::new(),
+            top_folders_today: Vec::new(),
+            top_folders_7d: Vec::new(),
+            top_folders_30d: Vec::new(),
+            hourly_writes: Vec::new(),
+            temperature_history: Vec::new(),
+            alerts: Vec::new(),
+            unack_warnings: 0,
+            unack_critical: 0,
+            write_source: crate::etw::WriteSource::Sysinfo,
+            etw_fallback_reason: None,
+            available_update: None,
             latest_ssd_delta_bytes: None,
             settings,
             data_changed: false,
@@ -323,22 +404,61 @@ pub fn check_and_send_alert(
     Ok(false)
 }
 
+/// Formats the dynamic system tray tooltip (e.g. `"Estus: 26% used, 14.2 GB written today"`).
+pub fn format_tray_tooltip(wear_pct: Option<u8>, today_bytes: u64) -> String {
+    let today_gb = today_bytes as f64 / crate::analytics::BYTES_PER_GB;
+    match wear_pct {
+        Some(pct) => format!("Estus: {pct}% used, {today_gb:.1} GB written today"),
+        None => format!("Estus: {today_gb:.1} GB written today"),
+    }
+}
+
+/// Reloads alerts and unacknowledged warning/critical counts from SQLite into `SharedState`.
+pub fn refresh_alerts_state(state: &AppState) {
+    if let Ok(conn) = crate::db::init_db() {
+        let alerts = crate::db::recent_alerts(&conn, 200).unwrap_or_default();
+        let (warnings, critical) = crate::db::unacknowledged_alert_counts(&conn).unwrap_or((0, 0));
+        if let Ok(mut s) = state.lock() {
+            s.alerts = alerts;
+            s.unack_warnings = warnings;
+            s.unack_critical = critical;
+            s.mark_data_changed();
+        }
+    }
+}
+
 /// Builds a crisp 32x32 anti-aliased RGBA tray icon with a drive glyph and semantic health dot.
 pub fn build_tray_icon(wear_pct: Option<u8>) -> Result<tray_icon::Icon> {
+    build_tray_icon_with_alert(wear_pct, 0)
+}
+
+/// Builds a 32x32 tray icon tinted for alert severity: `0` = normal, `1` = amber warning, `2` = red critical.
+pub fn build_tray_icon_with_alert(wear_pct: Option<u8>, alert_level: u8) -> Result<tray_icon::Icon> {
     let size = 32usize;
     let mut rgba = vec![0u8; size * size * 4];
 
-    let health_dot: [u8; 3] = match wear_pct {
-        Some(w) if w >= 80 => [248, 113, 113], // health_red
-        Some(w) if w >= 50 => [251, 191, 36],  // health_amber
-        Some(_) => [52, 211, 153],             // health_green
-        None => [34, 211, 238],                // accent cyan
+    let health_dot: [u8; 3] = match alert_level {
+        2 => [212, 102, 89], // rust red critical alert
+        1 => [201, 130, 43], // ember amber warning alert
+        _ => match wear_pct {
+            Some(w) if w >= 80 => [212, 102, 89],
+            Some(w) if w >= 50 => [201, 130, 43],
+            Some(_) => [123, 168, 128],
+            None => [201, 130, 43],
+        },
     };
 
-    let bg = [22u8, 25, 32];
-    let border = [52u8, 59, 76];
-    let drive_fill = [226u8, 232, 240];
-    let accent = [34u8, 211, 238];
+    let bg = [22u8, 23, 26]; // #16171A
+    let border = match alert_level {
+        2 => [184, 74, 62],  // #B84A3E
+        1 => [201, 130, 43], // #C9822B
+        _ => [58, 62, 69],   // #3A3E45
+    };
+    let drive_fill = [230u8, 225, 214]; // #E6E1D6
+    let accent = match alert_level {
+        2 => [184, 74, 62],
+        _ => [201, 130, 43],
+    };
 
     // Signed distance to rounded rectangle centered at (15.5, 15.5), half-size 14.5, radius 6.0
     for y in 0..size {
@@ -582,7 +702,11 @@ pub fn initialize_database_and_state(state: &AppState) -> Result<()> {
         }
     };
 
-    if let Err(e) = crate::db::prune_old_records(&conn, 90) {
+    let retention_days = state
+        .lock()
+        .map(|s| s.settings.retention_days)
+        .unwrap_or(90);
+    if let Err(e) = crate::db::prune(&conn, retention_days) {
         crate::logger::log_warn(&format!("Warning: Failed to prune old database records: {e}"));
     }
 
@@ -621,6 +745,13 @@ pub fn initialize_database_and_state(state: &AppState) -> Result<()> {
     let top_today = crate::db::top_processes(&conn, today_start_ts, 10)?;
     let top_7d = crate::db::top_processes(&conn, now_ts - 7 * 86_400, 10)?;
     let top_30d = crate::db::top_processes(&conn, now_ts - 30 * 86_400, 10)?;
+    let top_folders_today = crate::db::top_folders(&conn, today, 20).unwrap_or_default();
+    let top_folders_7d = crate::db::top_folders(&conn, today - chrono::Duration::days(7), 20).unwrap_or_default();
+    let top_folders_30d = crate::db::top_folders(&conn, today - chrono::Duration::days(30), 20).unwrap_or_default();
+    let hourly = crate::db::hourly_writes(&conn, None, 14).unwrap_or_default();
+    let temp_hist = crate::db::temperature_history(&conn, None, 30).unwrap_or_default();
+    let alerts = crate::db::recent_alerts(&conn, 200).unwrap_or_default();
+    let (unack_warnings, unack_critical) = crate::db::unacknowledged_alert_counts(&conn).unwrap_or((0, 0));
 
     if let Ok(mut s) = state.lock() {
         s.detected_drives = drives;
@@ -633,6 +764,14 @@ pub fn initialize_database_and_state(state: &AppState) -> Result<()> {
         s.top_processes_today = top_today;
         s.top_processes_7d = top_7d;
         s.top_processes_30d = top_30d;
+        s.top_folders_today = top_folders_today;
+        s.top_folders_7d = top_folders_7d;
+        s.top_folders_30d = top_folders_30d;
+        s.hourly_writes = hourly;
+        s.temperature_history = temp_hist;
+        s.alerts = alerts;
+        s.unack_warnings = unack_warnings;
+        s.unack_critical = unack_critical;
         s.mark_data_changed();
     }
 
@@ -739,6 +878,81 @@ pub fn poll_smart_cycle(state: &AppState) -> bool {
                             today,
                         );
 
+                        // Evaluate spike & health alerts (persisted to SQLite + optional toast/webhook)
+                        let (spike_gb, spike_cd, temp_warn, spare_warn, webhook_cfg, culprit_proc, culprit_folder) =
+                            if let Ok(s) = state.lock() {
+                                (
+                                    s.settings.spike_alert_threshold_gb,
+                                    s.settings.spike_alert_cooldown_mins,
+                                    s.settings.temp_warning_c,
+                                    s.settings.spare_warning_pct,
+                                    crate::webhooks::WebhookConfig::from(&s.settings),
+                                    s.top_processes_today.first().map(|(n, _)| n.clone()),
+                                    s.top_folders_today.first().map(|(f, _)| f.clone()),
+                                )
+                            } else {
+                                (10.0, 30, 70, 15, crate::webhooks::WebhookConfig::from(&Settings::default()), None, None)
+                            };
+
+                        if let Ok(Some(ev)) = crate::spike_alerts::evaluate_and_record(
+                            conn,
+                            &info.id,
+                            drive_label,
+                            snapshot.ts,
+                            spike_gb,
+                            spike_cd,
+                            culprit_proc.as_deref(),
+                            culprit_folder.as_deref(),
+                        ) {
+                            let _ = notify_rust::Notification::new()
+                                .appname("Estus")
+                                .summary(&format!("Write spike: {drive_label}"))
+                                .body(&ev.message)
+                                .show();
+                            let wh_body = match ev.top_process.as_deref() {
+                                Some(p) => format!(
+                                    "{drive_label}: {:.1} GB in {} min (mostly {p})",
+                                    ev.delta_bytes as f64 / crate::analytics::BYTES_PER_GB,
+                                    ev.window_secs / 60
+                                ),
+                                None => format!(
+                                    "{drive_label}: {:.1} GB in {} min",
+                                    ev.delta_bytes as f64 / crate::analytics::BYTES_PER_GB,
+                                    ev.window_secs / 60
+                                ),
+                            };
+                            crate::webhooks::send_async(
+                                webhook_cfg.clone(),
+                                crate::webhooks::WebhookCategory::Spike,
+                                "Estus Write Spike".to_string(),
+                                wh_body,
+                            );
+                        }
+
+                        if let Ok(health_events) = crate::health_alerts::evaluate_and_persist(
+                            conn,
+                            &info.id,
+                            drive_label,
+                            snapshot.ts,
+                            snapshot,
+                            temp_warn,
+                            spare_warn,
+                        ) {
+                            for hev in health_events {
+                                let _ = notify_rust::Notification::new()
+                                    .appname("Estus")
+                                    .summary(&format!("Health alert ({}): {drive_label}", hev.severity))
+                                    .body(&hev.message)
+                                    .show();
+                                crate::webhooks::send_async(
+                                    webhook_cfg.clone(),
+                                    crate::webhooks::WebhookCategory::Health,
+                                    format!("Estus Health Alert ({})", hev.severity),
+                                    hev.message,
+                                );
+                            }
+                        }
+
                         per_drive_writes.insert(info.id.clone(), daily);
                         per_drive_intervals.insert(info.id.clone(), intervals);
                         per_drive_snaps.insert(info.id.clone(), snapshot.clone());
@@ -747,14 +961,22 @@ pub fn poll_smart_cycle(state: &AppState) -> bool {
                 active_drives.push(info);
             }
 
-            let (all_db_drives, aggregated_daily, aggregated_intervals) = if let Ok(ref conn) = conn_res {
-                let d = crate::db::get_drives(conn).unwrap_or_else(|_| active_drives.clone());
-                let agg = crate::db::daily_writes(conn, None, 30).unwrap_or_default();
-                let agg_int = crate::db::get_intervals_24h(conn, None).unwrap_or_default();
-                (d, agg, agg_int)
-            } else {
-                (active_drives, Vec::new(), Vec::new())
-            };
+            let (all_db_drives, aggregated_daily, aggregated_intervals, hourly, temp_hist, alerts, unack_w, unack_c, folders_t, folders_7, folders_30) =
+                if let Ok(ref conn) = conn_res {
+                    let d = crate::db::get_drives(conn).unwrap_or_else(|_| active_drives.clone());
+                    let agg = crate::db::daily_writes(conn, None, 30).unwrap_or_default();
+                    let agg_int = crate::db::get_intervals_24h(conn, None).unwrap_or_default();
+                    let hr = crate::db::hourly_writes(conn, None, 14).unwrap_or_default();
+                    let th = crate::db::temperature_history(conn, None, 30).unwrap_or_default();
+                    let al = crate::db::recent_alerts(conn, 200).unwrap_or_default();
+                    let (uw, uc) = crate::db::unacknowledged_alert_counts(conn).unwrap_or((0, 0));
+                    let ft = crate::db::top_folders(conn, today, 20).unwrap_or_default();
+                    let f7 = crate::db::top_folders(conn, today - chrono::Duration::days(7), 20).unwrap_or_default();
+                    let f30 = crate::db::top_folders(conn, today - chrono::Duration::days(30), 20).unwrap_or_default();
+                    (d, agg, agg_int, hr, th, al, uw, uc, ft, f7, f30)
+                } else {
+                    (active_drives, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, 0, Vec::new(), Vec::new(), Vec::new())
+                };
 
             let first_snap = per_drive_snaps.values().next().cloned();
             let active_dev = all_db_drives.first().map(|d| d.device_path.clone());
@@ -773,6 +995,14 @@ pub fn poll_smart_cycle(state: &AppState) -> bool {
                 s.per_drive_intervals = per_drive_intervals;
                 s.daily_writes = aggregated_daily;
                 s.intervals_24h = aggregated_intervals;
+                s.hourly_writes = hourly;
+                s.temperature_history = temp_hist;
+                s.alerts = alerts;
+                s.unack_warnings = unack_w;
+                s.unack_critical = unack_c;
+                s.top_folders_today = folders_t;
+                s.top_folders_7d = folders_7;
+                s.top_folders_30d = folders_30;
                 if s.latest_smart.is_none() || first_snap.is_some() {
                     s.latest_smart = first_snap;
                 }
@@ -1084,6 +1314,7 @@ mod tests {
             drives,
             verbose_logging: true,
             theme_mode: crate::theme::ThemeMode::default(),
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&s).unwrap();
@@ -1178,6 +1409,7 @@ mod tests {
             drives: std::collections::HashMap::new(),
             verbose_logging: false,
             theme_mode: crate::theme::ThemeMode::default(),
+            ..Default::default()
         };
         let state = new_app_state(settings);
         let today = NaiveDate::from_ymd_opt(2026, 11, 16).unwrap();
@@ -1298,5 +1530,27 @@ mod tests {
 
         SMART_POLLER_RUNNING.store(false, Ordering::SeqCst);
         PROCS_POLLER_RUNNING.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn test_settings_backwards_compat_v1_json() {
+        let v1_json = r#"{
+            "alert_threshold_gb": 80.0,
+            "start_with_windows": true,
+            "last_notified_date": null
+        }"#;
+        let loaded: Settings = serde_json::from_str(v1_json).unwrap();
+        assert!((loaded.alert_threshold_gb - 80.0).abs() < 1e-6);
+        assert!(loaded.start_with_windows);
+        assert!((loaded.spike_alert_threshold_gb - 10.0).abs() < 1e-6);
+        assert_eq!(loaded.spike_alert_cooldown_mins, 30);
+        assert_eq!(loaded.temp_warning_c, 70);
+        assert_eq!(loaded.spare_warning_pct, 15);
+        assert_eq!(loaded.retention_days, 90);
+        assert!(loaded.update_check_enabled);
+        assert_eq!(loaded.last_update_check_ts, None);
+        assert!(loaded.webhook_spikes);
+        assert!(loaded.webhook_health);
+        assert!(!loaded.webhook_daily_summary);
     }
 }

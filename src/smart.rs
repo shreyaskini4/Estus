@@ -36,7 +36,7 @@ pub fn make_drive_id(serial: &str, model: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartSnapshot {
     pub ts: i64,
     pub data_units_written: u64,
@@ -45,6 +45,20 @@ pub struct SmartSnapshot {
     pub available_spare: u8,
     pub power_on_hours: u64,
     pub power_cycles: u64,
+    #[serde(default)]
+    pub temperature_c: Option<i64>,
+    #[serde(default)]
+    pub warning_temp_time: Option<u64>,
+    #[serde(default)]
+    pub critical_temp_time: Option<u64>,
+    #[serde(default)]
+    pub media_errors: Option<u64>,
+    #[serde(default)]
+    pub unsafe_shutdowns: Option<u64>,
+    #[serde(default)]
+    pub critical_warning: Option<u8>,
+    #[serde(default)]
+    pub error_log_entries: Option<u64>,
 }
 
 impl SmartSnapshot {
@@ -408,6 +422,20 @@ struct NvmeHealthInfo {
     available_spare: u8,
     power_on_hours: u64,
     power_cycles: u64,
+    #[serde(default)]
+    temperature: Option<i64>,
+    #[serde(default)]
+    warning_temp_time: Option<u64>,
+    #[serde(default)]
+    critical_temp_time: Option<u64>,
+    #[serde(default)]
+    media_errors: Option<u64>,
+    #[serde(default)]
+    unsafe_shutdowns: Option<u64>,
+    #[serde(default)]
+    critical_warning: Option<u8>,
+    #[serde(default)]
+    num_err_log_entries: Option<u64>,
 }
 
 pub fn is_permission_denied_str(s: &str) -> bool {
@@ -542,6 +570,13 @@ pub fn parse_sata_smart_attributes(
         available_spare,
         power_on_hours,
         power_cycles,
+        temperature_c: None,
+        warning_temp_time: None,
+        critical_temp_time: None,
+        media_errors: None,
+        unsafe_shutdowns: None,
+        critical_warning: None,
+        error_log_entries: None,
     })
 }
 
@@ -641,6 +676,13 @@ pub fn parse_smartctl_output_full(
                     available_spare: health.available_spare,
                     power_on_hours: health.power_on_hours,
                     power_cycles: health.power_cycles,
+                    temperature_c: health.temperature,
+                    warning_temp_time: health.warning_temp_time,
+                    critical_temp_time: health.critical_temp_time,
+                    media_errors: health.media_errors,
+                    unsafe_shutdowns: health.unsafe_shutdowns,
+                    critical_warning: health.critical_warning,
+                    error_log_entries: health.num_err_log_entries,
                 },
             )),
             Err(e) => Err(SmartError::ParseError(format!(
@@ -661,6 +703,13 @@ pub fn parse_smartctl_output_full(
                 available_spare: health.available_spare,
                 power_on_hours: health.power_on_hours,
                 power_cycles: health.power_cycles,
+                temperature_c: health.temperature,
+                warning_temp_time: health.warning_temp_time,
+                critical_temp_time: health.critical_temp_time,
+                media_errors: health.media_errors,
+                unsafe_shutdowns: health.unsafe_shutdowns,
+                critical_warning: health.critical_warning,
+                error_log_entries: health.num_err_log_entries,
             },
         ));
     }
@@ -1036,6 +1085,8 @@ mod tests {
         assert_eq!(snapshot.available_spare, 98);
         assert_eq!(snapshot.power_on_hours, 50);
         assert_eq!(snapshot.power_cycles, 20);
+        assert_eq!(snapshot.temperature_c, Some(35));
+        assert_eq!(snapshot.critical_warning, Some(0));
         assert_eq!(snapshot.host_bytes_written(), 512_000_000);
     }
 

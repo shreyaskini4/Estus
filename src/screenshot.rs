@@ -24,6 +24,9 @@ pub fn parse_screenshot_args(args: &[String]) -> Option<(PathBuf, NavTab)> {
         .and_then(|i| args.get(i + 1))
         .map(|s| match s.to_ascii_lowercase().as_str() {
             "processes" => NavTab::Processes,
+            "health" => NavTab::Health,
+            "advisor" => NavTab::Advisor,
+            "alerts" => NavTab::Alerts,
             "settings" => NavTab::Settings,
             "diagnostics" => NavTab::Diagnostics,
             _ => NavTab::Dashboard,
@@ -67,6 +70,8 @@ pub fn build_sample_state() -> AppState {
         available_spare: 100,
         power_on_hours: 3_420,
         power_cycles: 482,
+        temperature_c: Some(41),
+        ..Default::default()
     };
     let snap2 = SmartSnapshot {
         ts: now,
@@ -76,6 +81,8 @@ pub fn build_sample_state() -> AppState {
         available_spare: 100,
         power_on_hours: 1_890,
         power_cycles: 215,
+        temperature_c: Some(36),
+        ..Default::default()
     };
 
     let mut daily1 = Vec::with_capacity(30);
@@ -182,6 +189,7 @@ pub fn build_sample_state() -> AppState {
         drives: HashMap::new(),
         verbose_logging: false,
         theme_mode: ThemeMode::Dark,
+        ..Default::default()
     };
 
     let state = new_app_state(settings);
@@ -198,7 +206,7 @@ pub fn build_sample_state() -> AppState {
         per_intervals.insert(drive1.id.clone(), intervals.clone());
 
         s.detected_drives = vec![drive1.clone(), drive2];
-        s.selected_drive_id = Some(drive1.id);
+        s.selected_drive_id = Some(drive1.id.clone());
         s.per_drive_snapshots = snaps;
         s.per_drive_daily_writes = per_daily;
         s.per_drive_intervals = per_intervals;
@@ -214,6 +222,50 @@ pub fn build_sample_state() -> AppState {
             .iter()
             .map(|(n, b)| (n.clone(), b * 18))
             .collect();
+        let sample_folders = vec![
+            ("D:\\projects\\estus".to_string(), 14_200_000_000),
+            ("C:\\Users\\Demo\\AppData".to_string(), 8_100_000_000),
+            ("D:\\Games\\Steam".to_string(), 3_200_000_000),
+        ];
+        s.top_folders_today = sample_folders.clone();
+        s.top_folders_7d = sample_folders.iter().map(|(f, b)| (f.clone(), b * 5)).collect();
+        s.top_folders_30d = sample_folders.iter().map(|(f, b)| (f.clone(), b * 18)).collect();
+        s.temperature_history = (0..24)
+            .map(|h| crate::db::TemperaturePoint {
+                ts: now - (23 - h) * 3600,
+                temperature_c: 38 + ((h * 7) % 14),
+                warning_temp_time: Some(0),
+                critical_temp_time: Some(0),
+            })
+            .collect();
+        s.hourly_writes = (0..7 * 24)
+            .map(|h| crate::db::HourlyWrites {
+                hour_ts: ((now / 3600) - (7 * 24 - 1 - h)) * 3600,
+                bytes: ((h as u64 * 19) % 7) * 800_000_000,
+            })
+            .collect();
+        s.alerts = vec![
+            crate::db::AlertRecord {
+                id: 1,
+                ts: now - 1800,
+                drive_id: Some(drive1.id.clone()),
+                kind: "spike".to_string(),
+                severity: "warning".to_string(),
+                message: "12.4 GB in 10 min, mostly cargo.exe in D:\\projects\\estus".to_string(),
+                acknowledged: false,
+            },
+            crate::db::AlertRecord {
+                id: 2,
+                ts: now - 86_400,
+                drive_id: Some(drive1.id.clone()),
+                kind: "wear".to_string(),
+                severity: "info".to_string(),
+                message: "OS Drive reached 10% wear.".to_string(),
+                acknowledged: true,
+            },
+        ];
+        s.unack_warnings = 1;
+        s.unack_critical = 0;
         s.resolved_smartctl_path = Some("smartmontools\\bin\\smartctl.exe".to_string());
         s.smartctl_version = Some("smartctl 7.5 2025-04-30 r5714".to_string());
         s.active_device = Some("/dev/nvme0".to_string());

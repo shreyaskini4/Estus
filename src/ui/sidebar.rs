@@ -12,9 +12,12 @@ use crate::theme::{
 use crate::ui::widgets::mini_sparkline;
 use crate::ui::{format_bytes, NavTab, SsdWatchApp, UiSnapshot};
 
-const VIEW_NAV_ITEMS: [(NavTab, AppIcon, &str); 2] = [
+const VIEW_NAV_ITEMS: [(NavTab, AppIcon, &str); 5] = [
     (NavTab::Dashboard, AppIcon::Dashboard, "Dashboard"),
     (NavTab::Processes, AppIcon::Processes, "Processes"),
+    (NavTab::Health, AppIcon::Check, "Health"),
+    (NavTab::Advisor, AppIcon::Search, "Advisor"),
+    (NavTab::Alerts, AppIcon::Warning, "Alerts"),
 ];
 
 const FOOTER_NAV_ITEMS: [(NavTab, AppIcon, &str); 2] = [
@@ -45,12 +48,49 @@ pub fn drive_icon(protocol: &str) -> AppIcon {
     }
 }
 
-/// Formats an optional wear percentage as a compact monospace label (`"3%"` or `"--"`).
+/// Formats an optional wear percentage as a compact monospace label (`"3% used"` or `"--"`).
 pub fn format_wear_short(wear_pct: Option<u8>) -> String {
     match wear_pct {
-        Some(pct) => format!("{pct}%"),
+        Some(pct) => format!("{pct}% used"),
         None => "--".to_string(),
     }
+}
+
+/// Maps a wear percentage to a semantic severity color:
+/// - `< 20%`: `theme.health_green`
+/// - `20..=80%`: `theme.health_amber`
+/// - `> 80%`: `theme.health_red`
+pub fn wear_severity_color(theme: &Theme, wear_pct: u8) -> Color32 {
+    if wear_pct < 20 {
+        theme.health_green
+    } else if wear_pct <= 80 {
+        theme.health_amber
+    } else {
+        theme.health_red
+    }
+}
+
+/// Formats the hover tooltip for a drive row showing nickname (if set), model, and capacity.
+fn drive_hover_tooltip(drive: &DriveInfo, wear_pct: Option<u8>) -> String {
+    let nickname = drive
+        .nickname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cap = format_bytes(drive.capacity_bytes);
+    let mut lines = Vec::with_capacity(3);
+    if let Some(nick) = nickname {
+        lines.push(nick.to_string());
+        lines.push(format!("{} · {}", drive.model, cap));
+    } else {
+        lines.push(format!("{} · {}", drive.model, cap));
+    }
+    if !drive.enabled {
+        lines.push("Disabled".to_string());
+    } else if let Some(w) = wear_pct {
+        lines.push(format!("{w}% used"));
+    }
+    lines.join("\n")
 }
 
 /// Extracts the most recent `max_days` daily total write values in decimal GB for sparklines.
@@ -136,13 +176,18 @@ pub fn render(ui: &mut egui::Ui, theme: &Theme, app: &mut SsdWatchApp, snap: &Ui
         ui.add_space(SPACE_SM);
 
         // 2. Primary VIEW navigation
-        render_view_nav(ui, theme, app, collapsed);
+        render_view_nav(ui, theme, app, snap, collapsed);
         ui.add_space(SPACE_SM);
         paint_divider(ui, theme);
         ui.add_space(SPACE_SM);
 
         // 3. Drives section (fills remaining space above pinned footer)
-        let footer_reserve = if collapsed { 114.0 } else { 112.0 };
+        let update_extra = if snap.available_update.is_some() {
+            if collapsed { 28.0 } else { 24.0 }
+        } else {
+            0.0
+        };
+        let footer_reserve = (if collapsed { 114.0 } else { 112.0 }) + update_extra;
         let header_and_all_h = if collapsed { 46.0 } else { 74.0 };
         let drives_max_h = (ui.available_height() - footer_reserve - header_and_all_h).max(60.0);
 
@@ -205,13 +250,26 @@ fn render_section_label(ui: &mut egui::Ui, theme: &Theme, label: &str) {
     );
 }
 
-fn render_view_nav(ui: &mut egui::Ui, theme: &Theme, app: &mut SsdWatchApp, collapsed: bool) {
+fn render_view_nav(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    app: &mut SsdWatchApp,
+    snap: &UiSnapshot,
+    collapsed: bool,
+) {
     if !collapsed {
         render_section_label(ui, theme, "VIEW");
     }
+    let unack_total = snap.unack_warnings.saturating_add(snap.unack_critical);
+    let has_critical = snap.unack_critical > 0;
     for (tab, icon, label) in VIEW_NAV_ITEMS {
         let selected = app.active_tab == tab;
-        if render_nav_row(ui, theme, icon, label, selected, collapsed).clicked() {
+        let badge = if tab == NavTab::Alerts && unack_total > 0 {
+            Some((unack_total, has_critical))
+        } else {
+            None
+        };
+        if render_nav_row(ui, theme, icon, label, selected, collapsed, badge).clicked() {
             app.active_tab = tab;
         }
     }
@@ -224,11 +282,23 @@ fn render_nav_row(
     label: &str,
     selected: bool,
     collapsed: bool,
+    badge: Option<(u32, bool)>,
 ) -> egui::Response {
     if collapsed {
+        let dot_color = badge.map(|(_, critical)| {
+            if critical {
+                theme.health_red_fill
+            } else {
+                theme.accent
+            }
+        });
+        let tooltip = match badge {
+            Some((count, _)) => format!("{label} ({count})"),
+            None => label.to_string(),
+        };
         let mut clicked_resp = None;
         ui.vertical_centered(|ui| {
-            clicked_resp = Some(collapsed_icon_tile(ui, theme, icon, selected, None, label));
+            clicked_resp = Some(collapsed_icon_tile(ui, theme, icon, selected, dot_color, &tooltip));
         });
         clicked_resp.expect("vertical_centered runs closure once")
     } else {
@@ -273,6 +343,50 @@ fn render_nav_row(
                 },
                 fg,
             );
+
+            if let Some((count, critical)) = badge {
+                let count_text = if count > 99 {
+                    "99+".to_string()
+                } else {
+                    count.to_string()
+                };
+                let badge_bg = if critical {
+                    theme.health_red_fill
+                } else {
+                    theme.accent
+                };
+                let badge_fg = if critical {
+                    if theme.is_dark {
+                        theme.text_primary
+                    } else {
+                        theme.accent_on_fill
+                    }
+                } else {
+                    theme.accent_on_fill
+                };
+                let galley = ui.painter().layout_no_wrap(
+                    count_text,
+                    theme::mono_medium(FONT_LABEL - 1.0),
+                    badge_fg,
+                );
+                let pad_x = 5.0;
+                let badge_w = (galley.size().x + pad_x * 2.0).max(18.0);
+                let badge_h = 16.0;
+                let badge_rect = Rect::from_center_size(
+                    Pos2::new(rect.right() - SPACE_SM - badge_w * 0.5, rect.center().y),
+                    Vec2::new(badge_w, badge_h),
+                );
+                ui.painter().rect_filled(
+                    badge_rect,
+                    CornerRadius::same(RADIUS_XS as u8),
+                    badge_bg,
+                );
+                let text_pos = Pos2::new(
+                    badge_rect.center().x - galley.size().x * 0.5,
+                    badge_rect.center().y - galley.size().y * 0.5,
+                );
+                ui.painter().galley(text_pos, galley, badge_fg);
+            }
         }
         resp
     }
@@ -411,7 +525,7 @@ fn render_drive_row_expanded(
     let wear_color = if !drive.enabled {
         theme.text_muted
     } else if let Some(wear) = wear_pct {
-        theme.health_color(wear)
+        wear_severity_color(theme, wear)
     } else {
         theme.text_muted
     };
@@ -475,7 +589,7 @@ fn render_drive_row_expanded(
             } else {
                 ui.spacing_mut().item_spacing.y = 2.0;
 
-                // Top line: nickname/model + right-aligned wear figure + pencil icon
+                // Top line: nickname (or model if no nickname) + right-aligned pencil icon
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = SPACE_XS;
                     let name = drive_display_name(drive);
@@ -485,7 +599,7 @@ fn render_drive_row_expanded(
                         theme.text_primary
                     };
 
-                    let right_reserve = 56.0;
+                    let right_reserve = 26.0;
                     let name_w = (ui.available_width() - right_reserve).max(40.0);
                     ui.add_sized(
                         Vec2::new(name_w, 18.0),
@@ -509,34 +623,36 @@ fn render_drive_row_expanded(
                                 .filter(|n| !n.trim().is_empty())
                                 .unwrap_or_else(|| drive.model.clone());
                         }
+                    });
+                });
+
+                // Bottom line: capacity + "{pct}% used" (never duplicating model) + inline sparkline
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = SPACE_XS;
+                    let cap_text = if drive.enabled {
+                        format_bytes(drive.capacity_bytes)
+                    } else {
+                        format!("{} (off)", format_bytes(drive.capacity_bytes))
+                    };
+                    ui.label(
+                        egui::RichText::new(cap_text)
+                            .size(FONT_LABEL)
+                            .font(egui::FontId::new(FONT_LABEL, egui::FontFamily::Monospace))
+                            .color(theme.text_secondary),
+                    );
+                    if drive.enabled && wear_pct.is_some() {
+                        ui.label(
+                            egui::RichText::new("·")
+                                .size(FONT_LABEL)
+                                .color(theme.text_muted),
+                        );
                         ui.label(
                             egui::RichText::new(&wear_text)
                                 .size(FONT_LABEL)
                                 .font(theme::mono_medium(FONT_LABEL))
                                 .color(wear_color),
                         );
-                    });
-                });
-
-                // Bottom line: truncated model subtitle + inline sparkline
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = SPACE_XS;
-                    let subtitle = if drive.enabled {
-                        drive.model.clone()
-                    } else {
-                        format!("{} (off)", drive.model)
-                    };
-                    let spark_reserve = 56.0;
-                    let sub_w = (ui.available_width() - spark_reserve).max(40.0);
-                    ui.add_sized(
-                        Vec2::new(sub_w, 14.0),
-                        egui::Label::new(
-                            egui::RichText::new(subtitle)
-                                .size(FONT_LABEL)
-                                .color(theme.text_secondary),
-                        )
-                        .truncate(),
-                    );
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         mini_sparkline(ui, theme, &recent_gb, true);
@@ -553,7 +669,9 @@ fn render_drive_row_expanded(
     }
 
     if !is_editing {
-        let click_resp = ui.interact(rect, row_id, Sense::click());
+        let click_resp = ui
+            .interact(rect, row_id, Sense::click())
+            .on_hover_text(drive_hover_tooltip(drive, wear_pct));
         if selected && selection_changed {
             click_resp.scroll_to_me(None);
         }
@@ -605,22 +723,7 @@ fn render_drives_collapsed(
                         } else {
                             theme.text_muted
                         };
-                        let tooltip = match wear_pct {
-                            Some(w) if drive.enabled => format!(
-                                "{} ({}) · {}% wear",
-                                drive_display_name(drive),
-                                format_bytes(drive.capacity_bytes),
-                                w
-                            ),
-                            _ if !drive.enabled => {
-                                format!("{} (off)", drive_display_name(drive))
-                            }
-                            _ => format!(
-                                "{} ({})",
-                                drive_display_name(drive),
-                                format_bytes(drive.capacity_bytes)
-                            ),
-                        };
+                        let tooltip = drive_hover_tooltip(drive, wear_pct);
 
                         let resp = collapsed_icon_tile(
                             ui,
@@ -704,13 +807,69 @@ fn render_pinned_footer(
 
     for (tab, icon, label) in FOOTER_NAV_ITEMS {
         let selected = app.active_tab == tab;
-        if render_nav_row(ui, theme, icon, label, selected, collapsed).clicked() {
+        if render_nav_row(ui, theme, icon, label, selected, collapsed, None).clicked() {
             app.active_tab = tab;
         }
     }
 
     ui.add_space(SPACE_XS);
+    if let Some(ref info) = snap.available_update {
+        render_update_link(ui, theme, info, collapsed);
+        ui.add_space(2.0);
+    }
     render_smartctl_status(ui, theme, app, snap, collapsed);
+}
+
+fn render_update_link(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    info: &crate::update_check::UpdateInfo,
+    collapsed: bool,
+) {
+    let ver = info.version.trim_start_matches(['v', 'V']);
+    let link_text = format!("Update available: v{ver}");
+
+    if collapsed {
+        ui.vertical_centered(|ui| {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+            if ui.is_rect_visible(rect) {
+                if resp.hovered() {
+                    ui.painter().rect_filled(
+                        rect,
+                        CornerRadius::same(RADIUS_SM as u8),
+                        theme.bg_elevated,
+                    );
+                }
+                theme::paint_icon(ui.painter(), rect.shrink(5.0), AppIcon::Export, theme.accent_text);
+            }
+            if resp.on_hover_text(&link_text).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(&info.html_url));
+            }
+        });
+    } else {
+        let desired = Vec2::new(ui.available_width(), 22.0);
+        let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+        if ui.is_rect_visible(rect) {
+            if resp.hovered() {
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(RADIUS_SM as u8),
+                    theme.bg_elevated,
+                );
+            }
+            let text_pos = Pos2::new(rect.left() + SPACE_MD, rect.center().y);
+            ui.painter().text(
+                text_pos,
+                Align2::LEFT_CENTER,
+                &link_text,
+                theme::ui_medium(FONT_LABEL),
+                theme.accent_text,
+            );
+        }
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(&info.html_url));
+        }
+    }
 }
 
 fn render_smartctl_status(
@@ -846,10 +1005,39 @@ mod tests {
 
     #[test]
     fn test_format_wear_short() {
-        assert_eq!(format_wear_short(Some(0)), "0%");
-        assert_eq!(format_wear_short(Some(3)), "3%");
-        assert_eq!(format_wear_short(Some(100)), "100%");
+        assert_eq!(format_wear_short(Some(0)), "0% used");
+        assert_eq!(format_wear_short(Some(3)), "3% used");
+        assert_eq!(format_wear_short(Some(100)), "100% used");
         assert_eq!(format_wear_short(None), "--");
+    }
+
+    #[test]
+    fn test_wear_severity_color_thresholds() {
+        let theme = Theme::dark();
+        assert_eq!(wear_severity_color(&theme, 0), theme.health_green);
+        assert_eq!(wear_severity_color(&theme, 19), theme.health_green);
+        assert_eq!(wear_severity_color(&theme, 20), theme.health_amber);
+        assert_eq!(wear_severity_color(&theme, 50), theme.health_amber);
+        assert_eq!(wear_severity_color(&theme, 80), theme.health_amber);
+        assert_eq!(wear_severity_color(&theme, 81), theme.health_red);
+        assert_eq!(wear_severity_color(&theme, 100), theme.health_red);
+    }
+
+    #[test]
+    fn test_nav_items_order() {
+        let tabs: Vec<NavTab> = VIEW_NAV_ITEMS.iter().map(|(t, _, _)| *t).collect();
+        assert_eq!(
+            tabs,
+            vec![
+                NavTab::Dashboard,
+                NavTab::Processes,
+                NavTab::Health,
+                NavTab::Advisor,
+                NavTab::Alerts,
+            ]
+        );
+        let footer_tabs: Vec<NavTab> = FOOTER_NAV_ITEMS.iter().map(|(t, _, _)| *t).collect();
+        assert_eq!(footer_tabs, vec![NavTab::Settings, NavTab::Diagnostics]);
     }
 
     #[test]

@@ -61,11 +61,22 @@ Pre-built releases are available on the [GitHub Releases](https://github.com/shr
 - Minimizes to the system tray with Show and Quit context menu options.
 - Autostart with Windows via Task Scheduler, starting silently to the tray on logon.
 
-### Diagnostics and Storage
+### Diagnostics, Storage, and Privacy
 - Multi-stage smartctl auto-detection: custom user path, system PATH, Program Files, and Windows Registry.
-- Built-in Diagnostics panel for path browsing, re-detection, and inspecting raw output.
-- Embedded SQLite database (WAL mode) with automatic schema migration and 90-day data pruning.
+- Built-in Diagnostics panel for path browsing, re-detection, raw output, log folder shortcut, and 24-hour intervals CSV export.
+- Embedded SQLite database (WAL mode) with batched writes (flushed every 30 to 60 seconds), retention pruning, `VACUUM INTO` backups, and validated restore.
+- Self-contained HTML Drive Report Card (inline SVG chart, no external requests, serial number excluded by default).
 - Rotating file logger (1 MB limit) with panic hook for crash diagnostics.
+
+### Logical (ETW) vs Physical (SMART) Writes
+- When available, Estus uses Windows ETW (`Microsoft-Windows-Kernel-File`, session `EstusTrace`) to measure per-process and top-level folder writes (depth 3 max, no full file names stored), falling back to `sysinfo` if ETW is unavailable.
+- ETW file-level writes are **logical** writes (passing through the OS page cache) and will differ from the SSD controller's **physical** SMART write counter. Estus always uses SMART as the source of truth for daily totals and presents process/folder data as a share of real writes.
+- Any stale `EstusTrace` session is cleaned up automatically on startup, exit, and panic.
+
+### Network Calls & Secret Storage
+- **Daily Update Check**: Once per day (enabled by default; toggleable in Settings), Estus calls the GitHub Releases API (`api.github.com/repos/shreyaskini4/Estus/releases/latest`) to check for a newer version. It never downloads or installs anything automatically.
+- **Optional Webhooks**: If you configure a Discord webhook URL or Telegram bot token/chat ID in Settings, Estus sends alerts (drive nickname, numbers, and culprit process only; no serial numbers, personal paths, or usernames) from a background thread with a 5-second timeout and 1 retry.
+- **Data & Secrets Location**: Settings (including any configured webhook URL/token, masked in the UI and never logged) are stored in `%APPDATA%\estus\Estus\config\settings.json`. The SQLite database and logs are stored in `%LOCALAPPDATA%\estus\Estus\data\`.
 
 ---
 

@@ -1,24 +1,34 @@
 #![windows_subsystem = "windows"]
 
+pub mod advisor;
 pub mod analytics;
 pub mod app_core;
 pub mod autostart;
 pub mod db;
+pub mod etw;
+pub mod export;
+pub mod health_alerts;
 pub mod logger;
 mod process_util;
 pub mod procs;
+pub mod projection;
 mod screenshot;
 pub mod single_instance;
 pub mod smart;
+pub mod smart_health;
+pub mod spike_alerts;
 pub mod theme;
 pub mod ui;
+pub mod update_check;
+pub mod webhooks;
 
 use std::sync::Arc;
 
 fn main() -> eframe::Result<()> {
-    // Install panic hook so uncaught panics are captured into estus.log
+    // Install panic hook so uncaught panics are captured into estus.log and ETW session is stopped
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
+        crate::etw::stop_stale_session();
         let panic_msg = crate::logger::format_panic_info(panic_info);
         crate::logger::log_error(&panic_msg);
         default_hook(panic_info);
@@ -65,8 +75,20 @@ fn main() -> eframe::Result<()> {
             s.is_logon_startup = true;
         }
 
-    // 4. Start background worker threads (SMART poller, procs poller, database pruning)
+    // 4. Clean up any stale ETW session from a previous crash and start background workers
+    crate::etw::stop_stale_session();
     let _threads = app_core::start_background_threads(Arc::clone(&state), start_minimized);
+
+    // 4b. Check GitHub Releases once per day in the background (if enabled)
+    let update_state = Arc::clone(&state);
+    crate::update_check::spawn_daily_check(Arc::clone(&state), move |info| {
+        if let Some(u) = info
+            && let Ok(mut s) = update_state.lock()
+        {
+            s.available_update = Some(u);
+            s.mark_data_changed();
+        }
+    });
 
     // 5. Initialize system tray
     let tray_bundle = app_core::init_tray().ok();
@@ -150,7 +172,8 @@ fn main() -> eframe::Result<()> {
         }),
     );
 
-    // Take a final snapshot on graceful app exit
+    // Take a final snapshot and stop any ETW trace session on graceful app exit
+    crate::etw::stop_stale_session();
     app_core::take_exit_snapshot(&state);
 
     // Keep primary instance mutex guard alive until process exit
