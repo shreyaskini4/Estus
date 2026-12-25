@@ -11,6 +11,7 @@ eframe = "0.37.0"
 egui = "0.37.0"
 egui_plot = "0.38.0"
 notify-rust = "4.19.0"
+png = "0.18.1"
 rfd = "0.18.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }

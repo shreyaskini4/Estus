@@ -147,6 +147,7 @@ pub struct SharedState {
     pub rescan_requested: bool,
     pub is_logon_startup: bool,
     pub initialization_error: Option<String>,
+    pub autostart_status: crate::autostart::AutostartStatus,
     pub egui_ctx: Option<egui::Context>,
 }
 
@@ -179,6 +180,7 @@ impl SharedState {
             rescan_requested: false,
             is_logon_startup: false,
             initialization_error: None,
+            autostart_status: crate::autostart::AutostartStatus::default(),
             egui_ctx: None,
         }
     }
@@ -489,6 +491,77 @@ pub fn init_app_environment(state: &AppState) {
             s.initialization_error = Some(err_msg);
             s.mark_data_changed();
         }
+    }
+}
+
+/// Self-heals the Windows autostart scheduled task based on `settings.start_with_windows`
+/// and updates `SharedState::autostart_status` with the resulting task state and any error.
+pub fn self_heal_autostart(state: &AppState) {
+    let start_with_windows = state
+        .lock()
+        .map(|s| s.settings.start_with_windows)
+        .unwrap_or(false);
+
+    let heal_error = match crate::autostart::sync_task_with_settings(start_with_windows) {
+        Ok(_) => None,
+        Err(e) => {
+            let msg = e.to_string();
+            crate::logger::log_error(&format!("Autostart self-heal failed: {msg}"));
+            Some(msg)
+        }
+    };
+
+    let mut status = crate::autostart::status();
+    status.self_heal_error = heal_error;
+
+    if let Ok(mut s) = state.lock() {
+        s.autostart_status = status;
+        s.mark_data_changed();
+    }
+}
+
+/// Unconditionally recreates the autostart scheduled task and refreshes `SharedState::autostart_status`.
+pub fn repair_autostart(state: &AppState) -> Result<crate::autostart::AutostartStatus> {
+    let result = crate::autostart::repair();
+    let mut status = crate::autostart::status();
+
+    match result {
+        Ok(()) => {
+            status.self_heal_error = None;
+            if let Ok(mut s) = state.lock() {
+                s.autostart_status = status.clone();
+                s.mark_data_changed();
+            }
+            Ok(status)
+        }
+        Err(e) => {
+            status.self_heal_error = Some(e.to_string());
+            if let Ok(mut s) = state.lock() {
+                s.autostart_status = status;
+                s.mark_data_changed();
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Queries current autostart scheduled task status and updates `SharedState::autostart_status`,
+/// preserving any prior `self_heal_error` only while the task remains unhealthy or mismatched.
+pub fn refresh_autostart_status(state: &AppState) {
+    let mut status = crate::autostart::status();
+    let is_healthy = status.exists
+        && status.enabled
+        && status.matches_current_exe
+        && !status.has_battery_restrictions;
+
+    if let Ok(mut s) = state.lock() {
+        if !is_healthy {
+            status.self_heal_error = s.autostart_status.self_heal_error.clone();
+        } else {
+            status.self_heal_error = None;
+        }
+        s.autostart_status = status;
+        s.mark_data_changed();
     }
 }
 
@@ -1049,6 +1122,10 @@ mod tests {
         assert!(!state.rescan_requested);
         assert!(!state.is_logon_startup);
         assert_eq!(state.initialization_error, None);
+        assert_eq!(
+            state.autostart_status,
+            crate::autostart::AutostartStatus::default()
+        );
     }
 
     #[test]

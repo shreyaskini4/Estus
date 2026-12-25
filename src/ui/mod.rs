@@ -4,6 +4,7 @@ pub mod onboarding;
 pub mod processes;
 pub mod settings;
 pub mod sidebar;
+pub mod widgets;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -61,11 +62,13 @@ pub struct UiSnapshot {
     pub selected_daily_writes: Vec<crate::db::DailyWrites>,
     pub selected_intervals_24h: Vec<crate::db::SnapshotInterval>,
     pub per_drive_snapshots: std::collections::HashMap<String, SmartSnapshot>,
+    pub per_drive_daily_writes: std::collections::HashMap<String, Vec<crate::db::DailyWrites>>,
     pub smart_error: Option<SmartError>,
     pub top_today: Vec<(String, u64)>,
     pub top_7d: Vec<(String, u64)>,
     pub top_30d: Vec<(String, u64)>,
     pub settings: Settings,
+    pub autostart_status: crate::autostart::AutostartStatus,
     pub resolved_smartctl_path: Option<String>,
     pub smartctl_version: Option<String>,
     pub active_device: Option<String>,
@@ -336,11 +339,13 @@ impl SsdWatchApp {
             selected_daily_writes: s.get_selected_daily_writes().to_vec(),
             selected_intervals_24h: s.get_selected_intervals_24h().to_vec(),
             per_drive_snapshots: s.per_drive_snapshots.clone(),
+            per_drive_daily_writes: s.per_drive_daily_writes.clone(),
             smart_error: s.smart_error.clone(),
             top_today: s.top_processes_today.clone(),
             top_7d: s.top_processes_7d.clone(),
             top_30d: s.top_processes_30d.clone(),
             settings: s.settings.clone(),
+            autostart_status: s.autostart_status.clone(),
             resolved_smartctl_path: s.resolved_smartctl_path.clone(),
             smartctl_version: s.smartctl_version.clone(),
             active_device: s.active_device.clone(),
@@ -411,10 +416,44 @@ impl eframe::App for SsdWatchApp {
 
         let theme = theme::apply_theme(ui.ctx(), snap.settings.theme_mode);
 
-        let sidebar_width = if self.sidebar_collapsed { 56.0 } else { 240.0 };
-        egui::Panel::left("estus_sidebar")
-            .exact_size(sidebar_width)
-            .resizable(false)
+        // Keyboard navigation: Up/Down switches drives when no text input is focused
+        if !ui.ctx().egui_wants_keyboard_input() && !snap.detected_drives.is_empty() {
+            let up = ui.ctx().input(|i| i.key_pressed(egui::Key::ArrowUp));
+            let down = ui.ctx().input(|i| i.key_pressed(egui::Key::ArrowDown));
+            if up || down {
+                let mut entries: Vec<Option<String>> = Vec::with_capacity(snap.detected_drives.len() + 1);
+                entries.push(None);
+                for d in &snap.detected_drives {
+                    entries.push(Some(d.id.clone()));
+                }
+                let cur_idx = entries
+                    .iter()
+                    .position(|id| *id == snap.selected_drive_id)
+                    .unwrap_or(0);
+                let next_idx = if up {
+                    if cur_idx == 0 { entries.len() - 1 } else { cur_idx - 1 }
+                } else {
+                    (cur_idx + 1) % entries.len()
+                };
+                if let Ok(mut s) = self.state.lock() {
+                    s.selected_drive_id = entries[next_idx].clone();
+                    s.mark_data_changed();
+                }
+            }
+        }
+
+        let sidebar_panel = if self.sidebar_collapsed {
+            egui::Panel::left("estus_sidebar")
+                .exact_size(56.0)
+                .resizable(false)
+        } else {
+            egui::Panel::left("estus_sidebar")
+                .default_size(240.0)
+                .min_size(200.0)
+                .max_size(320.0)
+                .resizable(true)
+        };
+        sidebar_panel
             .frame(
                 egui::Frame::new()
                     .fill(theme.bg_sidebar)

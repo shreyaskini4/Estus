@@ -1156,6 +1156,7 @@ dependencies = [
  "egui_plot",
  "embed-manifest",
  "notify-rust",
+ "png",
  "rfd",
  "rusqlite",
  "serde",

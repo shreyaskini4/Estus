@@ -1,7 +1,7 @@
 use crate::smart::SmartError;
 use crate::theme::{
-    self, AppIcon, Theme, FONT_BODY, FONT_HEADING, FONT_LABEL, FONT_MONO, RADIUS_LG, RADIUS_MD,
-    RADIUS_SM, SPACE_MD, SPACE_SM, SPACE_XS,
+    self, AppIcon, Theme, FONT_BODY, FONT_HEADING, FONT_LABEL, FONT_MONO, RADIUS_MD, RADIUS_SM,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
 };
 use crate::ui::{SsdWatchApp, UiSnapshot};
 
@@ -13,6 +13,7 @@ pub fn render_banner(ui: &mut egui::Ui, theme: &Theme, app: &mut SsdWatchApp, sn
         render_alert_frame(
             ui,
             theme,
+            theme.health_red_fill,
             theme.health_red,
             "Initialization Error",
             init_err,
@@ -31,7 +32,8 @@ pub fn render_banner(ui: &mut egui::Ui, theme: &Theme, app: &mut SsdWatchApp, sn
                 render_alert_frame(
                     ui,
                     theme,
-                    theme.health_amber,
+                    theme.accent,
+                    theme.accent_text,
                     "Administrator Privileges Required",
                     detail,
                     Some("SMART hardware queries on Windows require elevated access. Close Estus and relaunch as Administrator."),
@@ -42,10 +44,11 @@ pub fn render_banner(ui: &mut egui::Ui, theme: &Theme, app: &mut SsdWatchApp, sn
                 render_alert_frame(
                     ui,
                     theme,
-                    theme.health_amber,
+                    theme.accent,
+                    theme.accent_text,
                     "Storage Device Not Found",
                     detail,
-                    Some("Verify the drive is connected or click Rescan in the sidebar."),
+                    Some("Verify the drive is connected or click Rescan drives."),
                 );
                 ui.add_space(SPACE_MD);
             }
@@ -55,10 +58,11 @@ pub fn render_banner(ui: &mut egui::Ui, theme: &Theme, app: &mut SsdWatchApp, sn
                 render_alert_frame(
                     ui,
                     theme,
+                    theme.health_red_fill,
                     theme.health_red,
                     "SMART Telemetry Error",
                     detail,
-                    Some("Check the Diagnostics tab for raw smartctl output."),
+                    Some("Check the Diagnostics view for raw smartctl output."),
                 );
                 ui.add_space(SPACE_MD);
             }
@@ -66,63 +70,83 @@ pub fn render_banner(ui: &mut egui::Ui, theme: &Theme, app: &mut SsdWatchApp, sn
     }
 }
 
-/// Renders animated loading skeleton cards while the first data fetch is in flight.
+/// Renders a flat, restrained loading skeleton while the first data fetch is in flight.
+/// Pulse animation runs strictly between `bg_surface` and `bg_elevated` and stops immediately
+/// once `app.shimmer_active` is false so idle CPU stays near 0%.
 pub fn render_skeleton(ui: &mut egui::Ui, theme: &Theme, app: &mut SsdWatchApp) {
-    let time = ui.ctx().input(|i| i.time);
-    let pulse = ((time * 2.6).sin() * 0.5 + 0.5) as f32;
-    let shimmer_fill = theme
-        .bg_elevated
-        .lerp_to_gamma(theme.border_subtle, pulse * 0.55);
-
-    if app.shimmer_active {
+    let fill = if app.shimmer_active {
+        let time = ui.ctx().input(|i| i.time);
+        let pulse = ((time * 2.2).sin() * 0.5 + 0.5) as f32;
         ui.ctx().request_repaint();
-    }
+        theme.bg_surface.lerp_to_gamma(theme.bg_elevated, pulse)
+    } else {
+        theme.bg_elevated
+    };
 
-    theme::card(ui, theme, |ui| {
-        ui.set_width(ui.available_width());
-        skeleton_block(ui, shimmer_fill, 180.0, 18.0);
-        ui.add_space(SPACE_MD);
+    // Header + segmented life bar skeleton.
+    skeleton_block(ui, fill, 220.0, 26.0);
+    ui.add_space(SPACE_XS);
+    skeleton_block(ui, fill, 340.0, 12.0);
+    ui.add_space(SPACE_LG);
+    skeleton_block(ui, fill, 120.0, 10.0);
+    ui.add_space(SPACE_XS);
+    skeleton_block(ui, fill, ui.available_width(), 14.0);
+    ui.add_space(SPACE_LG);
 
-        let avail = ui.available_width();
-        let cols = if avail >= 720.0 { 3 } else { 2 };
-        let tile_w = ((avail - SPACE_MD * (cols - 1) as f32) / cols as f32).max(120.0);
+    // Open horizontal key-figures strip skeleton (hairline dividers, no boxed cards).
+    let avail = ui.available_width().max(160.0);
+    let cols = if avail >= 680.0 { 4 } else { 2 };
+    let col_w = ((avail - SPACE_LG * (cols - 1) as f32) / cols as f32).max(80.0);
 
-        egui::Grid::new("onboarding_skeleton_tiles")
-            .num_columns(cols)
-            .spacing([SPACE_MD, SPACE_MD])
-            .show(ui, |ui| {
-                for idx in 0..6 {
-                    egui::Frame::new()
-                        .fill(theme.bg_elevated)
-                        .stroke(egui::Stroke::new(1.0, theme.border_subtle))
-                        .corner_radius(egui::CornerRadius::same(RADIUS_MD as u8))
-                        .inner_margin(egui::Margin::same(SPACE_MD as i8))
-                        .show(ui, |ui| {
-                            ui.set_width((tile_w - SPACE_MD * 2.0).max(90.0));
-                            skeleton_block(ui, shimmer_fill, 84.0, 10.0);
-                            ui.add_space(SPACE_SM);
-                            skeleton_block(ui, shimmer_fill, 110.0, 22.0);
-                            ui.add_space(SPACE_XS);
-                            skeleton_block(ui, shimmer_fill, 96.0, 10.0);
-                        });
-                    if (idx + 1) % cols == 0 {
-                        ui.end_row();
-                    }
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for idx in 0..cols {
+            if idx > 0 {
+                let (div_rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::new(SPACE_LG, 52.0), egui::Sense::hover());
+                if ui.is_rect_visible(div_rect) {
+                    let x = div_rect.center().x;
+                    ui.painter().line_segment(
+                        [
+                            egui::Pos2::new(x, div_rect.top() + 2.0),
+                            egui::Pos2::new(x, div_rect.bottom() - 2.0),
+                        ],
+                        egui::Stroke::new(1.0, theme.border_subtle),
+                    );
                 }
-            });
+            }
+            ui.allocate_ui_with_layout(
+                egui::Vec2::new(col_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    skeleton_block(ui, fill, 76.0, 10.0);
+                    ui.add_space(SPACE_XS);
+                    skeleton_block(ui, fill, 104.0, 24.0);
+                    ui.add_space(SPACE_XS);
+                    skeleton_block(ui, fill, 64.0, 10.0);
+                },
+            );
+        }
     });
 
+    ui.add_space(SPACE_LG);
+    let sep_y = ui.cursor().top();
+    ui.painter().line_segment(
+        [
+            egui::Pos2::new(ui.cursor().left(), sep_y),
+            egui::Pos2::new(ui.cursor().left() + avail, sep_y),
+        ],
+        egui::Stroke::new(1.0, theme.border_subtle),
+    );
+    ui.add_space(SPACE_LG);
+
+    // Flat chart area skeleton.
+    skeleton_block(ui, fill, 160.0, 14.0);
     ui.add_space(SPACE_MD);
-
-    theme::card(ui, theme, |ui| {
-        ui.set_width(ui.available_width());
-        skeleton_block(ui, shimmer_fill, 200.0, 16.0);
-        ui.add_space(SPACE_MD);
-        skeleton_block(ui, shimmer_fill, ui.available_width(), 160.0);
-    });
+    skeleton_block(ui, fill, avail, 150.0);
 }
 
-/// Renders an actionable onboarding card when no drives are detected or `smartctl` is missing.
+/// Renders an actionable flat empty state when no drives are detected or `smartctl` is missing.
 pub fn render_empty_state(
     ui: &mut egui::Ui,
     theme: &Theme,
@@ -132,143 +156,55 @@ pub fn render_empty_state(
     let missing_smartctl = snap.resolved_smartctl_path.is_none()
         || matches!(snap.smart_error, Some(SmartError::SmartctlNotFound(_)));
 
-    theme::card(ui, theme, |ui| {
-        ui.set_width(ui.available_width());
+    let (accent_fill, icon, icon_color, title, subtitle) = if missing_smartctl {
+        (
+            theme.accent,
+            AppIcon::Warning,
+            theme.accent_text,
+            "smartctl not found",
+            "Estus requires smartmontools (smartctl) to read NVMe and SATA SSD wear telemetry.",
+        )
+    } else {
+        (
+            theme.border_strong,
+            AppIcon::DriveAll,
+            theme.text_secondary,
+            "No drives detected",
+            "No supported SSD drives were returned by the latest scan. Check drive connections or rescan.",
+        )
+    };
+
+    flat_left_accent_frame(ui, theme, accent_fill, |ui| {
         ui.horizontal(|ui| {
             let (icon_rect, _) =
-                ui.allocate_exact_size(egui::Vec2::splat(22.0), egui::Sense::hover());
-            let (icon, color, title) = if missing_smartctl {
-                (AppIcon::Warning, theme.health_amber, "smartctl Setup Required")
-            } else {
-                (AppIcon::DriveAll, theme.accent_text, "No SSD Drives Detected")
-            };
-            theme::paint_icon(ui.painter(), icon_rect, icon, color);
+                ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
+            theme::paint_icon(ui.painter(), icon_rect, icon, icon_color);
             ui.add_space(SPACE_XS);
             ui.label(
                 egui::RichText::new(title)
                     .size(FONT_HEADING)
-                    .strong()
+                    .font(theme::ui_medium(FONT_HEADING))
                     .color(theme.text_primary),
             );
         });
 
         ui.add_space(SPACE_SM);
         ui.label(
-            egui::RichText::new(if missing_smartctl {
-                "Estus uses smartmontools (smartctl) to read NVMe and SATA SSD wear telemetry."
-            } else {
-                "No supported SSD drives were found in the latest scan. Ensure smartctl is installed and drives are accessible."
-            })
-            .size(FONT_BODY)
-            .color(theme.text_secondary),
+            egui::RichText::new(subtitle)
+                .size(FONT_BODY)
+                .color(theme.text_secondary),
         );
 
         ui.add_space(SPACE_MD);
 
-        egui::Frame::new()
-            .fill(theme.bg_elevated)
-            .stroke(egui::Stroke::new(1.0, theme.border_subtle))
-            .corner_radius(egui::CornerRadius::same(RADIUS_MD as u8))
-            .inner_margin(egui::Margin::same(SPACE_MD as i8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    egui::RichText::new("1. Install smartmontools via Windows Package Manager:")
-                        .size(FONT_BODY)
-                        .color(theme.text_primary),
-                );
-                ui.add_space(SPACE_XS);
-
-                ui.horizontal_wrapped(|ui| {
-                    egui::Frame::new()
-                        .fill(theme.bg_surface)
-                        .stroke(egui::Stroke::new(1.0, theme.border_subtle))
-                        .corner_radius(egui::CornerRadius::same(RADIUS_SM as u8))
-                        .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(WINGET_INSTALL_CMD)
-                                    .size(FONT_MONO)
-                                    .monospace()
-                                    .color(theme.accent_text),
-                            );
-                        });
-                    ui.add_space(SPACE_XS);
-                    if theme::pill_button(ui, theme, "Copy command", None, false).clicked() {
-                        ui.ctx().copy_text(WINGET_INSTALL_CMD.to_string());
-                    }
-                });
-
-                ui.add_space(SPACE_MD);
-                ui.label(
-                    egui::RichText::new(
-                        "2. Or locate an existing smartctl.exe binary and re-detect devices:",
-                    )
-                    .size(FONT_BODY)
-                    .color(theme.text_primary),
-                );
-                ui.add_space(SPACE_XS);
-
-                ui.horizontal_wrapped(|ui| {
-                    if theme::pill_button(
-                        ui,
-                        theme,
-                        "Browse for smartctl.exe",
-                        Some(AppIcon::Folder),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        app.browse_for_smartctl();
-                    }
-                    ui.add_space(SPACE_XS);
-                    if theme::pill_button(ui, theme, "Re-detect", Some(AppIcon::Rescan), false)
-                        .clicked()
-                    {
-                        app.trigger_redetect();
-                    }
-                    ui.add_space(SPACE_XS);
-                    if theme::pill_button(ui, theme, "Rescan Drives", Some(AppIcon::Refresh), false)
-                        .clicked()
-                    {
-                        app.trigger_rescan();
-                    }
-                });
-            });
-    });
-}
-
-fn render_smartctl_missing_banner(
-    ui: &mut egui::Ui,
-    theme: &Theme,
-    app: &mut SsdWatchApp,
-    detail: &str,
-) {
-    egui::Frame::new()
-        .fill(theme.bg_surface)
-        .stroke(egui::Stroke::new(1.0, theme.health_amber))
-        .corner_radius(egui::CornerRadius::same(RADIUS_LG as u8))
-        .inner_margin(egui::Margin::same(SPACE_MD as i8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
-                theme::paint_icon(ui.painter(), icon_rect, AppIcon::Warning, theme.health_amber);
-                ui.label(
-                    egui::RichText::new("smartctl Not Found")
-                        .size(FONT_BODY)
-                        .strong()
-                        .color(theme.text_primary),
-                );
-                ui.label(
-                    egui::RichText::new(detail)
-                        .size(FONT_LABEL)
-                        .color(theme.text_secondary),
-                );
-            });
-
-            ui.add_space(SPACE_SM);
+        if missing_smartctl {
+            ui.label(
+                egui::RichText::new("Install smartmontools via Windows Package Manager:")
+                    .size(FONT_LABEL)
+                    .font(theme::ui_medium(FONT_LABEL))
+                    .color(theme.text_muted),
+            );
+            ui.add_space(SPACE_XS);
 
             ui.horizontal_wrapped(|ui| {
                 egui::Frame::new()
@@ -281,13 +217,18 @@ fn render_smartctl_missing_banner(
                             egui::RichText::new(WINGET_INSTALL_CMD)
                                 .size(FONT_MONO)
                                 .monospace()
-                                .color(theme.accent_text),
+                                .color(theme.text_primary),
                         );
                     });
-
-                if theme::pill_button(ui, theme, "Copy command", None, false).clicked() {
+                ui.add_space(SPACE_XS);
+                if theme::pill_button(ui, theme, "Copy", None, false).clicked() {
                     ui.ctx().copy_text(WINGET_INSTALL_CMD.to_string());
                 }
+            });
+
+            ui.add_space(SPACE_MD);
+
+            ui.horizontal_wrapped(|ui| {
                 if theme::pill_button(
                     ui,
                     theme,
@@ -299,64 +240,170 @@ fn render_smartctl_missing_banner(
                 {
                     app.browse_for_smartctl();
                 }
+                ui.add_space(SPACE_XS);
                 if theme::pill_button(ui, theme, "Re-detect", Some(AppIcon::Rescan), false)
                     .clicked()
                 {
                     app.trigger_redetect();
                 }
             });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                if theme::pill_button(ui, theme, "Rescan drives", Some(AppIcon::Refresh), true)
+                    .clicked()
+                {
+                    app.trigger_rescan();
+                }
+                ui.add_space(SPACE_XS);
+                if theme::pill_button(ui, theme, "Re-detect", Some(AppIcon::Rescan), false)
+                    .clicked()
+                {
+                    app.trigger_redetect();
+                }
+            });
+        }
+    });
+}
+
+fn render_smartctl_missing_banner(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    app: &mut SsdWatchApp,
+    detail: &str,
+) {
+    flat_left_accent_frame(ui, theme, theme.accent, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let (icon_rect, _) =
+                ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+            theme::paint_icon(ui.painter(), icon_rect, AppIcon::Warning, theme.accent_text);
+            ui.label(
+                egui::RichText::new("smartctl not found")
+                    .size(FONT_BODY)
+                    .font(theme::ui_medium(FONT_BODY))
+                    .color(theme.text_primary),
+            );
+            ui.label(
+                egui::RichText::new(detail)
+                    .size(FONT_LABEL)
+                    .color(theme.text_secondary),
+            );
         });
+
+        ui.add_space(SPACE_SM);
+
+        ui.horizontal_wrapped(|ui| {
+            egui::Frame::new()
+                .fill(theme.bg_elevated)
+                .stroke(egui::Stroke::new(1.0, theme.border_subtle))
+                .corner_radius(egui::CornerRadius::same(RADIUS_SM as u8))
+                .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(WINGET_INSTALL_CMD)
+                            .size(FONT_MONO)
+                            .monospace()
+                            .color(theme.text_primary),
+                    );
+                });
+
+            if theme::pill_button(ui, theme, "Copy", None, false).clicked() {
+                ui.ctx().copy_text(WINGET_INSTALL_CMD.to_string());
+            }
+            if theme::pill_button(
+                ui,
+                theme,
+                "Browse for smartctl.exe",
+                Some(AppIcon::Folder),
+                true,
+            )
+            .clicked()
+            {
+                app.browse_for_smartctl();
+            }
+            if theme::pill_button(ui, theme, "Re-detect", Some(AppIcon::Rescan), false).clicked() {
+                app.trigger_redetect();
+            }
+        });
+    });
 }
 
 fn render_alert_frame(
     ui: &mut egui::Ui,
     theme: &Theme,
-    border_color: egui::Color32,
+    left_border_color: egui::Color32,
+    icon_color: egui::Color32,
     title: &str,
     detail: &str,
     guidance: Option<&str>,
 ) {
-    egui::Frame::new()
+    flat_left_accent_frame(ui, theme, left_border_color, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let (icon_rect, _) =
+                ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+            theme::paint_icon(ui.painter(), icon_rect, AppIcon::Warning, icon_color);
+            ui.label(
+                egui::RichText::new(title)
+                    .size(FONT_BODY)
+                    .font(theme::ui_medium(FONT_BODY))
+                    .color(theme.text_primary),
+            );
+            ui.label(
+                egui::RichText::new(detail)
+                    .size(FONT_BODY)
+                    .color(theme.text_secondary),
+            );
+        });
+        if let Some(note) = guidance {
+            ui.add_space(SPACE_XS);
+            ui.label(
+                egui::RichText::new(note)
+                    .size(FONT_LABEL)
+                    .color(theme.text_muted),
+            );
+        }
+    });
+}
+
+/// Renders a flat `bg_surface` container with a 1px `border_subtle` outline, 4px corner radius,
+/// and a crisp 2px left accent bar painted along the inside left edge.
+fn flat_left_accent_frame(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    left_accent: egui::Color32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let response = egui::Frame::new()
         .fill(theme.bg_surface)
-        .stroke(egui::Stroke::new(1.0, border_color))
-        .corner_radius(egui::CornerRadius::same(RADIUS_LG as u8))
-        .inner_margin(egui::Margin::same(SPACE_MD as i8))
+        .stroke(egui::Stroke::new(1.0, theme.border_subtle))
+        .corner_radius(egui::CornerRadius::same(RADIUS_MD as u8))
+        .inner_margin(egui::Margin {
+            left: (SPACE_MD + 3.0) as i8,
+            right: SPACE_MD as i8,
+            top: SPACE_MD as i8,
+            bottom: SPACE_MD as i8,
+        })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
-                theme::paint_icon(ui.painter(), icon_rect, AppIcon::Warning, border_color);
-                ui.label(
-                    egui::RichText::new(title)
-                        .size(FONT_BODY)
-                        .strong()
-                        .color(theme.text_primary),
-                );
-                ui.label(
-                    egui::RichText::new(detail)
-                        .size(FONT_BODY)
-                        .color(theme.text_secondary),
-                );
-            });
-            if let Some(note) = guidance {
-                ui.add_space(SPACE_XS);
-                ui.label(
-                    egui::RichText::new(note)
-                        .size(FONT_LABEL)
-                        .color(theme.text_muted),
-                );
-            }
+            add_contents(ui);
         });
+
+    let rect = response.response.rect;
+    if ui.is_rect_visible(rect) {
+        let bar_rect = egui::Rect::from_min_max(
+            egui::Pos2::new(rect.left(), rect.top() + 1.0),
+            egui::Pos2::new(rect.left() + 3.0, rect.bottom() - 1.0),
+        );
+        ui.painter()
+            .rect_filled(bar_rect, egui::CornerRadius::same(1), left_accent);
+    }
 }
 
 fn skeleton_block(ui: &mut egui::Ui, fill: egui::Color32, width: f32, height: f32) {
     let clamped_w = width.min(ui.available_width()).max(16.0);
-    let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(clamped_w, height), egui::Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(egui::Vec2::new(clamped_w, height), egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::same(RADIUS_SM as u8), fill);
     }
 }
-
-

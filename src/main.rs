@@ -5,8 +5,9 @@ pub mod app_core;
 pub mod autostart;
 pub mod db;
 pub mod logger;
-pub mod process_util;
+mod process_util;
 pub mod procs;
+mod screenshot;
 pub mod single_instance;
 pub mod smart;
 pub mod theme;
@@ -22,6 +23,20 @@ fn main() -> eframe::Result<()> {
         crate::logger::log_error(&panic_msg);
         default_hook(panic_info);
     }));
+
+    // Log startup context immediately (before single-instance check exits) so we can tell
+    // whether Task Scheduler launched the process at all and with what args/CWD/exe path.
+    let cli_args: Vec<String> = std::env::args().collect();
+    let cwd = std::env::current_dir();
+    let exe = std::env::current_exe();
+    crate::logger::log_info(&format!(
+        "Process start: args={cli_args:?}, cwd={cwd:?}, exe={exe:?}"
+    ));
+
+    // Hidden screenshot capture mode (renders sample data at 1000x680, saves PNG, exits)
+    if let Some((out_path, tab)) = crate::screenshot::parse_screenshot_args(&cli_args) {
+        return crate::screenshot::run_screenshot(out_path, tab);
+    }
 
     // Single-instance guard: if another instance is running, bring it forward and exit cleanly
     let single_instance = Arc::new(crate::single_instance::acquire_or_activate());
@@ -41,8 +56,8 @@ fn main() -> eframe::Result<()> {
     // 2. Ensure application data and log directories exist on startup
     app_core::init_app_environment(&state);
 
-    // 3. Automatically sync autostart task path if "Start with Windows" is enabled in settings
-    let _ = crate::autostart::sync_task_with_settings(settings.start_with_windows);
+    // 3. Self-heal autostart task on startup if enabled and missing/stale/restricted
+    app_core::self_heal_autostart(&state);
 
     if start_minimized
         && let Ok(mut s) = state.lock() {
@@ -61,7 +76,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("Estus")
             .with_visible(!start_minimized)
-            .with_inner_size([1120.0, 740.0])
+            .with_inner_size([1000.0, 680.0])
             .with_min_inner_size([900.0, 600.0]),
         ..Default::default()
     };
