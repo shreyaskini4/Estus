@@ -1,27 +1,52 @@
 #![windows_subsystem = "windows"]
 
+pub mod advisor;
 pub mod analytics;
 pub mod app_core;
 pub mod autostart;
 pub mod db;
+pub mod etw;
+pub mod export;
+pub mod health_alerts;
 pub mod logger;
-pub mod process_util;
+mod process_util;
 pub mod procs;
+pub mod projection;
+mod screenshot;
 pub mod single_instance;
 pub mod smart;
+pub mod smart_health;
+pub mod spike_alerts;
 pub mod theme;
 pub mod ui;
+pub mod update_check;
+pub mod webhooks;
 
 use std::sync::Arc;
 
 fn main() -> eframe::Result<()> {
-    // Install panic hook so uncaught panics are captured into estus.log
+    // Install panic hook so uncaught panics are captured into estus.log and ETW session is stopped
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
+        crate::etw::stop_stale_session();
         let panic_msg = crate::logger::format_panic_info(panic_info);
         crate::logger::log_error(&panic_msg);
         default_hook(panic_info);
     }));
+
+    // Log startup context immediately (before single-instance check exits) so we can tell
+    // whether Task Scheduler launched the process at all and with what args/CWD/exe path.
+    let cli_args: Vec<String> = std::env::args().collect();
+    let cwd = std::env::current_dir();
+    let exe = std::env::current_exe();
+    crate::logger::log_info(&format!(
+        "Process start: args={cli_args:?}, cwd={cwd:?}, exe={exe:?}"
+    ));
+
+    // Hidden screenshot capture mode (renders sample data at 1000x680, saves PNG, exits)
+    if let Some((out_path, tab)) = crate::screenshot::parse_screenshot_args(&cli_args) {
+        return crate::screenshot::run_screenshot(out_path, tab);
+    }
 
     // Single-instance guard: if another instance is running, bring it forward and exit cleanly
     let single_instance = Arc::new(crate::single_instance::acquire_or_activate());
@@ -41,8 +66,8 @@ fn main() -> eframe::Result<()> {
     // 2. Ensure application data and log directories exist on startup
     app_core::init_app_environment(&state);
 
-    // 3. Automatically sync autostart task path if "Start with Windows" is enabled in settings
-    let _ = crate::autostart::sync_task_with_settings(settings.start_with_windows);
+    // 3. Self-heal autostart task on startup if enabled and missing/stale/restricted
+    app_core::self_heal_autostart(&state);
 
     if start_minimized
         && let Ok(mut s) = state.lock() {
@@ -50,8 +75,20 @@ fn main() -> eframe::Result<()> {
             s.is_logon_startup = true;
         }
 
-    // 4. Start background worker threads (SMART poller, procs poller, database pruning)
+    // 4. Clean up any stale ETW session from a previous crash and start background workers
+    crate::etw::stop_stale_session();
     let _threads = app_core::start_background_threads(Arc::clone(&state), start_minimized);
+
+    // 4b. Check GitHub Releases once per day in the background (if enabled)
+    let update_state = Arc::clone(&state);
+    crate::update_check::spawn_daily_check(Arc::clone(&state), move |info| {
+        if let Some(u) = info
+            && let Ok(mut s) = update_state.lock()
+        {
+            s.available_update = Some(u);
+            s.mark_data_changed();
+        }
+    });
 
     // 5. Initialize system tray
     let tray_bundle = app_core::init_tray().ok();
@@ -61,7 +98,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("Estus")
             .with_visible(!start_minimized)
-            .with_inner_size([1120.0, 740.0])
+            .with_inner_size([1000.0, 680.0])
             .with_min_inner_size([900.0, 600.0]),
         ..Default::default()
     };
@@ -135,7 +172,8 @@ fn main() -> eframe::Result<()> {
         }),
     );
 
-    // Take a final snapshot on graceful app exit
+    // Take a final snapshot and stop any ETW trace session on graceful app exit
+    crate::etw::stop_stale_session();
     app_core::take_exit_snapshot(&state);
 
     // Keep primary instance mutex guard alive until process exit

@@ -58,7 +58,7 @@ pub fn get_log_dir() -> PathBuf {
     if let Some(proj) = directories::ProjectDirs::from("com", "estus", "Estus") {
         proj.data_local_dir().to_path_buf()
     } else {
-        PathBuf::from(".")
+        std::env::temp_dir().join("Estus")
     }
 }
 

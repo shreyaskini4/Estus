@@ -1,16 +1,16 @@
 use crate::theme::{
-    self, AppIcon, Theme, FONT_BODY, FONT_HEADING, FONT_LABEL, FONT_MONO, RADIUS_MD, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XS,
+    self, ui_medium, AppIcon, Theme, FONT_BODY, FONT_HEADING, FONT_LABEL, FONT_MONO, RADIUS_MD,
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS,
 };
 use crate::ui::{format_intervals_csv, format_with_commas, SsdWatchApp, UiSnapshot};
 
-/// Renders the Diagnostics view (`smartctl` status, raw output, and 24-hour intervals).
+/// Renders the Diagnostics view (`smartctl` status, log file, raw output, and 24-hour intervals).
 pub fn render(ui: &mut egui::Ui, theme: &Theme, app: &mut SsdWatchApp, snap: &UiSnapshot) {
     theme::section_header(
         ui,
         theme,
         "Diagnostics",
-        Some("smartctl resolution, raw telemetry output, and 24-hour write intervals"),
+        Some("smartctl resolution, log file, raw telemetry output, and 24-hour write intervals"),
     );
     ui.add_space(SPACE_LG);
 
@@ -19,6 +19,9 @@ pub fn render(ui: &mut egui::Ui, theme: &Theme, app: &mut SsdWatchApp, snap: &Ui
         .auto_shrink([false, false])
         .show(ui, |ui| {
             render_smartctl_status_card(ui, theme, app, snap);
+            ui.add_space(SPACE_MD);
+
+            render_log_file_card(ui, theme);
             ui.add_space(SPACE_MD);
 
             render_raw_output_card(ui, theme, app, snap);
@@ -41,7 +44,7 @@ fn render_smartctl_status_card(
             ui.label(
                 egui::RichText::new("smartctl Status")
                     .size(FONT_HEADING)
-                    .strong()
+                    .font(ui_medium(FONT_HEADING))
                     .color(theme.text_primary),
             );
             ui.add_space(SPACE_SM);
@@ -49,7 +52,7 @@ fn render_smartctl_status_card(
             if snap.resolved_smartctl_path.is_some() {
                 theme::badge(ui, theme, "Found", theme.health_green);
             } else {
-                theme::badge(ui, theme, "Not Found", theme.health_red);
+                theme::badge(ui, theme, "Not found", theme.health_red);
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -59,8 +62,14 @@ fn render_smartctl_status_card(
                     app.trigger_redetect();
                 }
                 ui.add_space(SPACE_XS);
-                if theme::pill_button(ui, theme, "Browse...", Some(AppIcon::Folder), false)
-                    .clicked()
+                if theme::pill_button(
+                    ui,
+                    theme,
+                    "Browse for smartctl.exe",
+                    Some(AppIcon::Folder),
+                    false,
+                )
+                .clicked()
                 {
                     app.browse_for_smartctl();
                 }
@@ -68,69 +77,69 @@ fn render_smartctl_status_card(
         });
 
         ui.add_space(SPACE_MD);
+        paint_hairline(ui, theme);
 
-        egui::Grid::new("diagnostics_smartctl_meta")
-            .num_columns(2)
-            .spacing([SPACE_LG, SPACE_XS])
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("Resolved Path")
-                        .size(FONT_LABEL)
-                        .color(theme.text_muted),
-                );
-                ui.label(
-                    egui::RichText::new(
-                        snap.resolved_smartctl_path
-                            .as_deref()
-                            .unwrap_or("Not resolved"),
-                    )
-                    .size(FONT_MONO)
-                    .monospace()
+        render_kv_row(
+            ui,
+            theme,
+            "Resolved path",
+            snap.resolved_smartctl_path
+                .as_deref()
+                .unwrap_or("Not resolved"),
+            theme.text_primary,
+        );
+        render_kv_row(
+            ui,
+            theme,
+            "Version",
+            snap.smartctl_version.as_deref().unwrap_or("Unknown"),
+            theme.text_secondary,
+        );
+        render_kv_row(
+            ui,
+            theme,
+            "Active device",
+            snap.active_device.as_deref().unwrap_or("None"),
+            theme.text_secondary,
+        );
+        if let Some(err) = &snap.last_raw_error {
+            render_kv_row(ui, theme, "Last error", err, theme.health_red);
+        }
+    });
+}
+
+fn render_log_file_card(ui: &mut egui::Ui, theme: &Theme) {
+    theme::card(ui, theme, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Log File")
+                    .size(FONT_HEADING)
+                    .font(ui_medium(FONT_HEADING))
                     .color(theme.text_primary),
-                );
-                ui.end_row();
+            );
 
-                ui.label(
-                    egui::RichText::new("Version")
-                        .size(FONT_LABEL)
-                        .color(theme.text_muted),
-                );
-                ui.label(
-                    egui::RichText::new(snap.smartctl_version.as_deref().unwrap_or("Unknown"))
-                        .size(FONT_MONO)
-                        .monospace()
-                        .color(theme.text_secondary),
-                );
-                ui.end_row();
-
-                ui.label(
-                    egui::RichText::new("Active Device")
-                        .size(FONT_LABEL)
-                        .color(theme.text_muted),
-                );
-                ui.label(
-                    egui::RichText::new(snap.active_device.as_deref().unwrap_or("None"))
-                        .size(FONT_MONO)
-                        .monospace()
-                        .color(theme.text_secondary),
-                );
-                ui.end_row();
-
-                if let Some(err) = &snap.last_raw_error {
-                    ui.label(
-                        egui::RichText::new("Last Error")
-                            .size(FONT_LABEL)
-                            .color(theme.health_red),
-                    );
-                    ui.label(
-                        egui::RichText::new(err)
-                            .size(FONT_MONO)
-                            .monospace()
-                            .color(theme.health_red),
-                    );
-                    ui.end_row();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::pill_button(ui, theme, "Open log folder", Some(AppIcon::Folder), false)
+                    .clicked()
+                {
+                    let log_dir = crate::logger::get_log_dir();
+                    let _ = crate::process_util::create_no_window_command("explorer")
+                        .arg(log_dir)
+                        .spawn();
                 }
             });
+        });
+
+        ui.add_space(SPACE_SM);
+        let log_path = crate::logger::get_log_file_path();
+        render_kv_row(
+            ui,
+            theme,
+            "Location",
+            &log_path.display().to_string(),
+            theme.text_primary,
+        );
     });
 }
 
@@ -154,9 +163,9 @@ fn render_raw_output_card(
                 theme::paint_icon(ui.painter(), icon_rect, icon, theme.text_secondary);
                 let title_resp = ui.add(
                     egui::Label::new(
-                        egui::RichText::new("Raw smartctl Output")
+                        egui::RichText::new("Raw Output (Last Call)")
                             .size(FONT_HEADING)
-                            .strong()
+                            .font(ui_medium(FONT_HEADING))
                             .color(theme.text_primary),
                     )
                     .sense(egui::Sense::click()),
@@ -218,9 +227,9 @@ fn render_intervals_card(
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                egui::RichText::new("Intervals (Last 24 Hours)")
+                egui::RichText::new("24-Hour Write Intervals")
                     .size(FONT_HEADING)
-                    .strong()
+                    .font(ui_medium(FONT_HEADING))
                     .color(theme.text_primary),
             );
 
@@ -256,56 +265,163 @@ fn render_intervals_card(
             return;
         }
 
+        let total_w = ui.available_width();
+        let col_time = (total_w * 0.30).max(145.0);
+        let col_raw = (total_w * 0.24).max(105.0);
+        let col_delta = (total_w * 0.20).max(90.0);
+        let col_attr = (total_w - col_time - col_raw - col_delta - SPACE_LG * 3.0).max(90.0);
+
+        // Table header row
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = SPACE_LG;
+            ui.add_sized(
+                [col_time, 20.0],
+                egui::Label::new(
+                    egui::RichText::new("LOCAL TIME")
+                        .size(FONT_LABEL)
+                        .font(ui_medium(FONT_LABEL))
+                        .color(theme.text_muted),
+                ),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_sized(
+                    [col_attr, 20.0],
+                    egui::Label::new(
+                        egui::RichText::new("ATTRIBUTION")
+                            .size(FONT_LABEL)
+                            .font(ui_medium(FONT_LABEL))
+                            .color(theme.text_muted),
+                    ),
+                );
+                ui.add_sized(
+                    [col_delta, 20.0],
+                    egui::Label::new(
+                        egui::RichText::new("DELTA (GB)")
+                            .size(FONT_LABEL)
+                            .font(ui_medium(FONT_LABEL))
+                            .color(theme.text_muted),
+                    ),
+                );
+                ui.add_sized(
+                    [col_raw, 20.0],
+                    egui::Label::new(
+                        egui::RichText::new("RAW UNITS")
+                            .size(FONT_LABEL)
+                            .font(ui_medium(FONT_LABEL))
+                            .color(theme.text_muted),
+                    ),
+                );
+            });
+        });
+        paint_hairline(ui, theme);
+
         egui::ScrollArea::vertical()
             .id_salt("diagnostics_intervals_scroll")
             .max_height(320.0)
             .show(ui, |ui| {
-                egui::Grid::new("diagnostics_intervals_grid")
-                    .num_columns(4)
-                    .striped(true)
-                    .spacing([SPACE_LG, SPACE_SM])
-                    .min_col_width(90.0)
-                    .show(ui, |ui| {
-                        for header in ["Local Time", "Raw Data Units", "Delta (GB)", "Attribution"] {
-                            ui.label(
-                                egui::RichText::new(header)
-                                    .size(FONT_LABEL)
-                                    .strong()
-                                    .color(theme.text_muted),
-                            );
-                        }
-                        ui.end_row();
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for interval in &snap.selected_intervals_24h {
+                    let row_rect = egui::Rect::from_min_size(
+                        ui.cursor().min,
+                        egui::Vec2::new(ui.available_width(), 28.0),
+                    );
+                    let row_hovered = ui.rect_contains_pointer(row_rect);
+                    if row_hovered {
+                        ui.painter()
+                            .rect_filled(row_rect, egui::CornerRadius::ZERO, theme.bg_elevated);
+                    }
 
-                        for interval in &snap.selected_intervals_24h {
-                            let local_time = format_local_timestamp(interval.timestamp);
-                            ui.label(
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = SPACE_LG;
+                        let local_time = format_local_timestamp(interval.timestamp);
+                        ui.add_sized(
+                            [col_time, 27.0],
+                            egui::Label::new(
                                 egui::RichText::new(local_time)
                                     .size(FONT_MONO)
                                     .monospace()
                                     .color(theme.text_primary),
+                            ),
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::Vec2::new(col_attr, 27.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let badge_color =
+                                        attribution_badge_color(theme, &interval.attribution);
+                                    theme::badge(ui, theme, &interval.attribution, badge_color);
+                                },
                             );
-                            ui.label(
-                                egui::RichText::new(format_with_commas(
-                                    interval.raw_data_units_written,
-                                ))
-                                .size(FONT_MONO)
-                                .monospace()
-                                .color(theme.text_secondary),
+                            ui.add_sized(
+                                [col_delta, 27.0],
+                                egui::Label::new(
+                                    egui::RichText::new(format!("{:.4}", interval.delta_gb))
+                                        .size(FONT_MONO)
+                                        .monospace()
+                                        .color(theme.text_primary),
+                                ),
                             );
-                            ui.label(
-                                egui::RichText::new(format!("{:.4} GB", interval.delta_gb))
+                            ui.add_sized(
+                                [col_raw, 27.0],
+                                egui::Label::new(
+                                    egui::RichText::new(format_with_commas(
+                                        interval.raw_data_units_written,
+                                    ))
                                     .size(FONT_MONO)
                                     .monospace()
-                                    .color(theme.text_primary),
+                                    .color(theme.text_secondary),
+                                ),
                             );
-
-                            let badge_color = attribution_badge_color(theme, &interval.attribution);
-                            theme::badge(ui, theme, &interval.attribution, badge_color);
-                            ui.end_row();
-                        }
+                        });
                     });
+                    paint_hairline(ui, theme);
+                }
             });
     });
+}
+
+fn render_kv_row(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    label: &str,
+    value: &str,
+    value_color: egui::Color32,
+) {
+    ui.add_space(SPACE_XS);
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [140.0, 20.0],
+            egui::Label::new(
+                egui::RichText::new(label.to_uppercase())
+                    .size(FONT_LABEL)
+                    .font(ui_medium(FONT_LABEL))
+                    .color(theme.text_muted),
+            ),
+        );
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(value)
+                    .size(FONT_MONO)
+                    .monospace()
+                    .color(value_color),
+            )
+            .selectable(true)
+            .wrap(),
+        );
+    });
+    ui.add_space(SPACE_XS);
+    paint_hairline(ui, theme);
+}
+
+fn paint_hairline(ui: &mut egui::Ui, theme: &Theme) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::Vec2::new(ui.available_width(), 1.0),
+        egui::Sense::hover(),
+    );
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::ZERO, theme.border_subtle);
 }
 
 fn export_intervals_csv(app: &mut SsdWatchApp, intervals: &[crate::db::SnapshotInterval]) {

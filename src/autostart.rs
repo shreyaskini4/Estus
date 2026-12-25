@@ -1,6 +1,29 @@
 use anyhow::Result;
+use std::path::{Path, PathBuf};
 
 pub const TASK_NAME: &str = "Estus";
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AutostartStatus {
+    pub exists: bool,
+    pub enabled: bool,
+    pub stored_exe_path: Option<String>,
+    pub working_directory: Option<String>,
+    pub has_battery_restrictions: bool,
+    pub last_run_time: Option<String>,
+    pub last_result: Option<String>,
+    pub matches_current_exe: bool,
+    pub self_heal_error: Option<String>,
+}
+
+/// RAII guard to guarantee temporary XML file cleanup even on early return or error.
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 /// Escapes XML special characters for safe inclusion in Task Scheduler XML.
 pub fn escape_xml(s: &str) -> String {
@@ -31,25 +54,50 @@ pub fn unescape_xml(s: &str) -> String {
 pub fn clean_exe_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.starts_with('"')
-        && let Some(end) = trimmed[1..].find('"') {
-            return trimmed[1..1 + end].trim().to_string();
-        }
+        && let Some(end) = trimmed[1..].find('"')
+    {
+        return trimmed[1..1 + end].trim().to_string();
+    }
     if let Some(idx) = trimmed.find(" --minimized") {
         return trimmed[..idx].trim_matches('"').trim().to_string();
     }
     trimmed.trim_matches('"').trim().to_string()
 }
 
+/// Extracts the inner text of the first occurrence of `<tag>...</tag>` from XML, unescaping entities.
+fn extract_tag_from_xml(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)?;
+    let after = &xml[start + open.len()..];
+    let end = after.find(&close)?;
+    let inner = after[..end].trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(unescape_xml(inner))
+    }
+}
+
 /// Extracts the target executable command path from Task Scheduler XML output.
 pub fn extract_command_from_xml(xml: &str) -> Option<String> {
-    if let Some(start) = xml.find("<Command>") {
-        let after = &xml[start + "<Command>".len()..];
-        if let Some(end) = after.find("</Command>") {
-            let cmd = after[..end].trim();
-            let unescaped = unescape_xml(cmd);
-            let cleaned = clean_exe_path(&unescaped);
-            if !cleaned.is_empty() {
-                return Some(cleaned);
+    let unescaped = extract_tag_from_xml(xml, "Command")?;
+    let cleaned = clean_exe_path(&unescaped);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Extracts a field value by prefix from `schtasks /Query /FO LIST /V` output.
+fn extract_field_from_list_output(output: &str, prefix: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix(prefix) {
+            let v = val.trim();
+            if !v.is_empty() {
+                return Some(v.to_string());
             }
         }
     }
@@ -58,16 +106,13 @@ pub fn extract_command_from_xml(xml: &str) -> Option<String> {
 
 /// Extracts the target executable command from `schtasks /Query /FO LIST /V` output.
 pub fn extract_command_from_list_output(output: &str) -> Option<String> {
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if let Some(val) = trimmed.strip_prefix("Task To Run:") {
-            let cleaned = clean_exe_path(val.trim());
-            if !cleaned.is_empty() {
-                return Some(cleaned);
-            }
-        }
+    let raw = extract_field_from_list_output(output, "Task To Run:")?;
+    let cleaned = clean_exe_path(&raw);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
     }
-    None
 }
 
 /// Encodes a UTF-8 string into UTF-16LE bytes with a Byte Order Mark (BOM: 0xFF, 0xFE).
@@ -82,11 +127,47 @@ pub fn encode_utf16_le_bom(s: &str) -> Vec<u8> {
     bytes
 }
 
+/// Determines the current Windows user ID via `USERDOMAIN` and `USERNAME` env vars.
+/// Falls back to `USERNAME` only if `USERDOMAIN` is empty or missing.
+fn current_user_id() -> Option<String> {
+    let username = std::env::var("USERNAME").ok().map(|s| s.trim().to_string())?;
+    if username.is_empty() {
+        return None;
+    }
+    let domain = std::env::var("USERDOMAIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match domain {
+        Some(d) => Some(format!(r"{d}\{username}")),
+        None => Some(username),
+    }
+}
+
+/// Compares two filesystem paths using canonicalization when available,
+/// falling back to case-insensitive comparison.
+fn paths_match(p1: &str, p2: &str) -> bool {
+    let c1 = std::fs::canonicalize(p1).ok();
+    let c2 = std::fs::canonicalize(p2).ok();
+    match (c1, c2) {
+        (Some(a), Some(b)) => a == b,
+        _ => p1
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(p2.trim_end_matches(['\\', '/'])),
+    }
+}
+
 /// Generates the Task Scheduler XML definition for Estus autostart with highest available privileges.
-pub fn generate_task_xml(exe_path: &str) -> String {
-    let escaped_path = escape_xml(exe_path);
+pub fn generate_task_xml(exe_path: &str, working_dir: &str, user_id: Option<&str>) -> String {
+    let escaped_exe = escape_xml(exe_path);
+    let escaped_dir = escape_xml(working_dir);
+    let user_id_block = match user_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(uid) => format!("\n      <UserId>{}</UserId>", escape_xml(uid)),
+        None => String::new(),
+    };
+
     format!(
-r#"<?xml version="1.0" encoding="UTF-16"?>
+        r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>Estus SSD Monitor Autostart</Description>
@@ -94,10 +175,11 @@ r#"<?xml version="1.0" encoding="UTF-16"?>
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
+      <Delay>PT30S</Delay>{user_id_block}
     </LogonTrigger>
   </Triggers>
   <Principals>
-    <Principal id="Author">
+    <Principal id="Author">{user_id_block}
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>HighestAvailable</RunLevel>
     </Principal>
@@ -106,47 +188,67 @@ r#"<?xml version="1.0" encoding="UTF-16"?>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>{}</Command>
+      <Command>{escaped_exe}</Command>
       <Arguments>--minimized</Arguments>
+      <WorkingDirectory>{escaped_dir}</WorkingDirectory>
     </Exec>
   </Actions>
-</Task>"#,
-        escaped_path
+</Task>"#
     )
 }
 
 /// Helper to execute `schtasks` using `create_no_window_command` and log the command and result.
-fn run_schtasks(args: &[&str]) -> std::io::Result<std::process::Output> {
+fn run_schtasks_logged(args: &[&str], log_at_info: bool) -> std::io::Result<std::process::Output> {
     let mut cmd = crate::process_util::create_no_window_command("schtasks");
     cmd.args(args);
     let full_cmd_str = format!("schtasks {}", args.join(" "));
-    crate::logger::log_debug(&format!("Executing: {}", full_cmd_str));
+    if log_at_info {
+        crate::logger::log_info(&format!("Executing: {full_cmd_str}"));
+    } else {
+        crate::logger::log_debug(&format!("Executing: {full_cmd_str}"));
+    }
 
     match cmd.output() {
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            crate::logger::log_debug(&format!(
-                "Result for [{}]: status={}, stdout={}, stderr={}",
-                full_cmd_str,
-                output.status,
+            let code_str = output
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "none".to_string());
+            let msg = format!(
+                "Result for [{full_cmd_str}]: exit_code={code_str}, stdout={}, stderr={}",
                 stdout.trim(),
                 stderr.trim()
-            ));
+            );
+            if log_at_info {
+                if output.status.success() {
+                    crate::logger::log_info(&msg);
+                } else {
+                    crate::logger::log_error(&msg);
+                }
+            } else {
+                crate::logger::log_debug(&msg);
+            }
             Ok(output)
         }
         Err(e) => {
-            crate::logger::log_error(&format!(
-                "Failed to execute [{}]: {}",
-                full_cmd_str, e
-            ));
+            crate::logger::log_error(&format!("Failed to execute [{full_cmd_str}]: {e}"));
             Err(e)
         }
     }
+}
+
+/// Helper to execute `schtasks` with debug-level logging for routine queries.
+fn run_schtasks(args: &[&str]) -> std::io::Result<std::process::Output> {
+    run_schtasks_logged(args, false)
 }
 
 /// Parses the output of `schtasks /Query` to determine if the task exists and is enabled.
@@ -158,20 +260,178 @@ pub fn parse_is_enabled_from_query_output(exit_success: bool, stdout: &str) -> b
     !lower.contains("disabled")
 }
 
-/// Checks whether the Estus autostart scheduled task is currently registered and enabled.
+/// Determines whether a task defined by Task Scheduler XML is enabled.
+/// Checks both `<Settings><Enabled>` and `<LogonTrigger><Enabled>` (defaulting to enabled if omitted).
+fn parse_enabled_from_xml(xml: &str) -> bool {
+    if let Some(settings_start) = xml.find("<Settings>")
+        && let Some(settings_rel_end) = xml[settings_start..].find("</Settings>")
+    {
+        let settings = &xml[settings_start..settings_start + settings_rel_end];
+        if let Some(val) = extract_tag_from_xml(settings, "Enabled")
+            && val.eq_ignore_ascii_case("false")
+        {
+            return false;
+        }
+    }
+    if let Some(trigger_start) = xml.find("<LogonTrigger>")
+        && let Some(trigger_rel_end) = xml[trigger_start..].find("</LogonTrigger>")
+    {
+        let trigger = &xml[trigger_start..trigger_start + trigger_rel_end];
+        if let Some(val) = extract_tag_from_xml(trigger, "Enabled")
+            && val.eq_ignore_ascii_case("false")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks if the XML specifies battery restrictions that prevent running or stop the task on battery.
+fn has_battery_restrictions_in_xml(xml: &str) -> bool {
+    let disallow = extract_tag_from_xml(xml, "DisallowStartIfOnBatteries")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let stop_on = extract_tag_from_xml(xml, "StopIfGoingOnBatteries")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    disallow || stop_on
+}
+
+/// Verifies from `schtasks /Query /TN Estus /XML` output that the task exists, is enabled,
+/// and points to `current_exe`.
+pub fn is_task_enabled_and_matching(exit_success: bool, xml: &str, current_exe: &str) -> bool {
+    if !exit_success {
+        return false;
+    }
+    if !parse_enabled_from_xml(xml) {
+        return false;
+    }
+    match extract_command_from_xml(xml) {
+        Some(cmd) => paths_match(&cmd, current_exe),
+        None => false,
+    }
+}
+
+/// Parses `AutostartStatus` from the outputs of `schtasks /Query /TN Estus /XML` and
+/// `schtasks /Query /TN Estus /FO LIST /V`.
+pub fn parse_status_from_outputs(
+    xml_ok: bool,
+    xml_stdout: &str,
+    list_ok: bool,
+    list_stdout: &str,
+    current_exe: &str,
+) -> AutostartStatus {
+    let exists = xml_ok || list_ok;
+    if !exists {
+        return AutostartStatus::default();
+    }
+
+    let stored_exe_path = if xml_ok {
+        extract_command_from_xml(xml_stdout)
+    } else {
+        None
+    }
+    .or_else(|| {
+        if list_ok {
+            extract_command_from_list_output(list_stdout)
+        } else {
+            None
+        }
+    });
+
+    let working_directory = if xml_ok {
+        extract_tag_from_xml(xml_stdout, "WorkingDirectory")
+    } else {
+        None
+    };
+
+    let has_battery_restrictions = xml_ok && has_battery_restrictions_in_xml(xml_stdout);
+
+    let enabled = if xml_ok {
+        parse_enabled_from_xml(xml_stdout)
+    } else {
+        parse_is_enabled_from_query_output(list_ok, list_stdout)
+    };
+
+    let last_run_time = if list_ok {
+        extract_field_from_list_output(list_stdout, "Last Run Time:")
+    } else {
+        None
+    };
+
+    let last_result = if list_ok {
+        extract_field_from_list_output(list_stdout, "Last Result:")
+    } else {
+        None
+    };
+
+    let matches_current_exe = stored_exe_path
+        .as_deref()
+        .is_some_and(|cmd| paths_match(cmd, current_exe));
+
+    AutostartStatus {
+        exists,
+        enabled,
+        stored_exe_path,
+        working_directory,
+        has_battery_restrictions,
+        last_run_time,
+        last_result,
+        matches_current_exe,
+        self_heal_error: None,
+    }
+}
+
+/// Checks whether the Estus autostart scheduled task is currently registered, enabled,
+/// and points to the current executable.
 pub fn is_enabled() -> bool {
-    match run_schtasks(&["/Query", "/TN", TASK_NAME]) {
-        Ok(output) => parse_is_enabled_from_query_output(
+    let Ok(current_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(current_exe_str) = current_exe.to_str() else {
+        return false;
+    };
+
+    match run_schtasks(&["/Query", "/TN", TASK_NAME, "/XML"]) {
+        Ok(output) => is_task_enabled_and_matching(
             output.status.success(),
             &String::from_utf8_lossy(&output.stdout),
+            current_exe_str,
         ),
         Err(_) => false,
     }
 }
 
+/// Queries `schtasks` for both XML definition and verbose list details to build `AutostartStatus`.
+pub fn status() -> AutostartStatus {
+    let current_exe_str = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(String::from))
+        .unwrap_or_default();
+
+    let (xml_ok, xml_stdout) = match run_schtasks(&["/Query", "/TN", TASK_NAME, "/XML"]) {
+        Ok(output) => (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        ),
+        Err(_) => (false, String::new()),
+    };
+
+    let (list_ok, list_stdout) =
+        match run_schtasks(&["/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"]) {
+            Ok(output) => (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+            ),
+            Err(_) => (false, String::new()),
+        };
+
+    parse_status_from_outputs(xml_ok, &xml_stdout, list_ok, &list_stdout, &current_exe_str)
+}
+
 /// Creates or updates the Estus scheduled task by generating an XML definition and importing it via `schtasks /XML`.
-pub fn create_task_from_xml(exe_path: &str) -> Result<()> {
-    let xml = generate_task_xml(exe_path);
+pub fn create_task_from_xml(exe_path: &str, working_dir: &str, user_id: Option<&str>) -> Result<()> {
+    let xml = generate_task_xml(exe_path, working_dir, user_id);
+    crate::logger::log_info(&format!("Generated autostart task XML:\n{xml}"));
+
     let temp_dir = std::env::temp_dir();
     let random_suffix: u128 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -182,6 +442,7 @@ pub fn create_task_from_xml(exe_path: &str) -> Result<()> {
         std::process::id(),
         random_suffix
     ));
+    let _guard = TempFileGuard(temp_xml_path.clone());
 
     let utf16_bytes = encode_utf16_le_bom(&xml);
     std::fs::write(&temp_xml_path, utf16_bytes)?;
@@ -190,72 +451,57 @@ pub fn create_task_from_xml(exe_path: &str) -> Result<()> {
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("Invalid temp XML path"))?;
 
-    let result = run_schtasks(&["/Create", "/TN", TASK_NAME, "/XML", temp_path_str, "/F"]);
+    let output = run_schtasks_logged(
+        &["/Create", "/TN", TASK_NAME, "/XML", temp_path_str, "/F"],
+        true,
+    )?;
 
-    // Always clean up the temporary XML file
-    let _ = std::fs::remove_file(&temp_xml_path);
-
-    let output = result?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("schtasks /Create /XML failed: {}", stderr.trim());
+        let msg = format!("schtasks /Create /XML failed: {}", stderr.trim());
+        crate::logger::log_error(&msg);
+        anyhow::bail!("{msg}");
     }
 
     Ok(())
 }
 
-/// Fallback method to create the Estus scheduled task using direct `schtasks /Create` parameters.
-pub fn create_task_direct(exe_path: &str) -> Result<()> {
-    let tr_arg = format!("\"{}\" --minimized", exe_path);
-    let output = run_schtasks(&[
-        "/Create",
-        "/TN",
-        TASK_NAME,
-        "/TR",
-        &tr_arg,
-        "/SC",
-        "ONLOGON",
-        "/RL",
-        "HIGHEST",
-        "/F",
-    ])?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("Direct schtasks creation failed: {}", stderr.trim());
-    }
-
-    crate::logger::log_info("Successfully configured autostart task via direct schtasks command");
-    Ok(())
-}
-
-/// Enables autostart by registering a scheduled task pointing to the current executable with `--minimized`.
-/// Attempts XML import first for full setting fidelity (e.g. battery, execution time limit),
-/// and falls back to direct `schtasks /Create` if XML import fails.
+/// Enables autostart by registering a scheduled task from XML pointing to the current executable with `--minimized`.
 pub fn enable() -> Result<()> {
     let current_exe = std::env::current_exe()?;
     let exe_path = current_exe
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("Current executable path is not valid UTF-8"))?;
+    let working_dir = current_exe
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Executable parent directory is not valid UTF-8"))?;
+    let user_id = current_user_id();
 
-    match create_task_from_xml(exe_path) {
+    create_task_from_xml(exe_path, working_dir, user_id.as_deref())?;
+    crate::logger::log_info("Successfully configured autostart task via XML");
+    Ok(())
+}
+
+/// Unconditionally recreates the Estus autostart scheduled task from XML.
+pub fn repair() -> Result<()> {
+    crate::logger::log_info("Repairing autostart scheduled task...");
+    match enable() {
         Ok(()) => {
-            crate::logger::log_info("Successfully configured autostart task via XML");
+            crate::logger::log_info("Autostart scheduled task repaired successfully");
             Ok(())
         }
         Err(e) => {
-            crate::logger::log_warn(&format!(
-                "Failed to configure autostart task via XML: {}. Falling back to direct schtasks command.",
-                e
-            ));
-            create_task_direct(exe_path)
+            crate::logger::log_error(&format!("Failed to repair autostart scheduled task: {e}"));
+            Err(e)
         }
     }
 }
 
 /// Disables autostart by removing the Estus scheduled task via `schtasks /Delete`.
 pub fn disable() -> Result<()> {
-    let output = run_schtasks(&["/Delete", "/TN", TASK_NAME, "/F"])?;
+    let output = run_schtasks_logged(&["/Delete", "/TN", TASK_NAME, "/F"], true)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         // If the task does not exist, consider it already disabled without error
@@ -270,61 +516,48 @@ pub fn disable() -> Result<()> {
 /// Retrieves the configured executable path from the scheduled task, if any.
 pub fn get_task_command() -> Option<String> {
     if let Ok(output) = run_schtasks(&["/Query", "/TN", TASK_NAME, "/XML"])
-        && output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if let Some(cmd) = extract_command_from_xml(&stdout) {
-                return Some(cmd);
-            }
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(cmd) = extract_command_from_xml(&stdout) {
+            return Some(cmd);
         }
+    }
 
     if let Ok(output) = run_schtasks(&["/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"])
-        && output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if let Some(cmd) = extract_command_from_list_output(&stdout) {
-                return Some(cmd);
-            }
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(cmd) = extract_command_from_list_output(&stdout) {
+            return Some(cmd);
         }
+    }
 
     None
 }
 
-/// If "Start with Windows" is enabled in settings and the scheduled task currently points to a different
-/// exe path than `current_exe()` (or the task is missing/corrupted), recreates the task to point to `current_exe()`.
+/// If "Start with Windows" is enabled in settings and the scheduled task is missing, points to a different
+/// exe path, has battery restrictions, or lacks a matching working directory, recreates the task from XML.
 /// Returns `Ok(true)` if the task was updated/created, `Ok(false)` if no change was needed or feature is disabled.
 pub fn sync_task_with_settings(start_with_windows: bool) -> Result<bool> {
     if !start_with_windows {
         return Ok(false);
     }
 
-    let current_exe = std::env::current_exe()?;
-    let current_exe_str = current_exe
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("Current executable path is not valid UTF-8"))?;
-
-    let configured_cmd = match get_task_command() {
-        Some(cmd) => cmd,
-        None => {
-            crate::logger::log_info(
-                "Autostart is enabled in settings but scheduled task is missing or invalid; creating task",
-            );
-            enable()?;
-            return Ok(true);
-        }
+    let s = status();
+    let expected_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().and_then(|d| d.to_str().map(String::from)));
+    let working_dir_mismatch = match (&s.working_directory, &expected_dir) {
+        (Some(actual), Some(expected)) => !paths_match(actual, expected),
+        (None, _) => true,
+        (Some(_), None) => false,
     };
 
-    let needs_update = {
-        let cur_canonical = std::fs::canonicalize(&current_exe).ok();
-        let cfg_canonical = std::fs::canonicalize(&configured_cmd).ok();
-        match (cur_canonical, cfg_canonical) {
-            (Some(p1), Some(p2)) => p1 != p2,
-            _ => !current_exe_str.eq_ignore_ascii_case(&configured_cmd),
-        }
-    };
-
-    if needs_update {
+    if !s.exists || !s.matches_current_exe || s.has_battery_restrictions || working_dir_mismatch {
         crate::logger::log_info(&format!(
-            "Autostart task executable path changed from '{}' to '{}'; updating task",
-            configured_cmd, current_exe_str
+            "Autostart task requires sync (exists={}, matches_current_exe={}, has_battery_restrictions={}, working_dir={:?}, expected_dir={:?}); recreating task",
+            s.exists, s.matches_current_exe, s.has_battery_restrictions, s.working_directory, expected_dir
         ));
         enable()?;
         Ok(true)
@@ -363,25 +596,45 @@ mod tests {
     #[test]
     fn test_generate_task_xml_structure() {
         let exe = r#"C:\Program Files\Estus\estus.exe"#;
-        let xml = generate_task_xml(exe);
+        let dir = r#"C:\Program Files\Estus"#;
+        let user = r#"MYPC\shrey"#;
+        let xml = generate_task_xml(exe, dir, Some(user));
 
-        // Required elements
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(xml.contains("<LogonTrigger>"));
         assert!(xml.contains("<Enabled>true</Enabled>"));
+        assert!(xml.contains("<Delay>PT30S</Delay>"));
+        assert!(xml.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
+        assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
         assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
         assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
         assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
-        assert!(xml.contains("<Command>C:\\Program Files\\Estus\\estus.exe</Command>"));
+        assert!(xml.contains(r"<UserId>MYPC\shrey</UserId>"));
+        // UserId should appear in both LogonTrigger and Principal
+        assert_eq!(xml.matches(r"<UserId>MYPC\shrey</UserId>").count(), 2);
+        assert!(xml.contains(r"<Command>C:\Program Files\Estus\estus.exe</Command>"));
         assert!(xml.contains("<Arguments>--minimized</Arguments>"));
+        assert!(xml.contains(r"<WorkingDirectory>C:\Program Files\Estus</WorkingDirectory>"));
+    }
+
+    #[test]
+    fn test_generate_task_xml_without_user_id() {
+        let xml = generate_task_xml(r"C:\Estus\estus.exe", r"C:\Estus", None);
+        assert!(!xml.contains("<UserId>"));
+        assert!(xml.contains("<Delay>PT30S</Delay>"));
+        assert!(xml.contains("<WorkingDirectory>C:\\Estus</WorkingDirectory>"));
     }
 
     #[test]
     fn test_generate_task_xml_with_escaped_characters() {
         let exe = r#"C:\Apps & Tools <X>\estus.exe"#;
-        let xml = generate_task_xml(exe);
+        let dir = r#"C:\Apps & Tools <X>"#;
+        let user = r#"DOM&1\user<test>"#;
+        let xml = generate_task_xml(exe, dir, Some(user));
         assert!(xml.contains("<Command>C:\\Apps &amp; Tools &lt;X&gt;\\estus.exe</Command>"));
+        assert!(xml.contains("<WorkingDirectory>C:\\Apps &amp; Tools &lt;X&gt;</WorkingDirectory>"));
+        assert!(xml.contains("<UserId>DOM&amp;1\\user&lt;test&gt;</UserId>"));
     }
 
     #[test]
@@ -469,6 +722,130 @@ Scheduled Task State:                 Enabled
             true,
             "Folder: \\\nStatus: Running"
         ));
+    }
+
+    #[test]
+    fn test_is_task_enabled_and_matching() {
+        let xml = generate_task_xml(
+            r"C:\Program Files\Estus\estus.exe",
+            r"C:\Program Files\Estus",
+            Some(r"PC\user"),
+        );
+
+        assert!(is_task_enabled_and_matching(
+            true,
+            &xml,
+            r"C:\Program Files\Estus\estus.exe"
+        ));
+        // Case-insensitive match
+        assert!(is_task_enabled_and_matching(
+            true,
+            &xml,
+            r"c:\program files\estus\ESTUS.EXE"
+        ));
+        // Exe mismatch
+        assert!(!is_task_enabled_and_matching(
+            true,
+            &xml,
+            r"C:\Other\estus.exe"
+        ));
+        // Query failed
+        assert!(!is_task_enabled_and_matching(
+            false,
+            &xml,
+            r"C:\Program Files\Estus\estus.exe"
+        ));
+        // Disabled in Settings
+        let disabled_settings = xml.replace(
+            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n    <Enabled>true</Enabled>",
+            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n    <Enabled>false</Enabled>",
+        );
+        assert!(!is_task_enabled_and_matching(
+            true,
+            &disabled_settings,
+            r"C:\Program Files\Estus\estus.exe"
+        ));
+        // Disabled in LogonTrigger
+        let disabled_trigger = xml.replace(
+            "<LogonTrigger>\n      <Enabled>true</Enabled>",
+            "<LogonTrigger>\n      <Enabled>false</Enabled>",
+        );
+        assert!(!is_task_enabled_and_matching(
+            true,
+            &disabled_trigger,
+            r"C:\Program Files\Estus\estus.exe"
+        ));
+    }
+
+    #[test]
+    fn test_parse_status_from_outputs_healthy() {
+        let xml = generate_task_xml(
+            r"C:\Estus\estus.exe",
+            r"C:\Estus",
+            Some(r"PC\user"),
+        );
+        let list = r#"
+Folder: \
+TaskName:                             \Estus
+Last Run Time:                        12/25/2026 9:00:00 AM
+Last Result:                          0
+Task To Run:                          C:\Estus\estus.exe --minimized
+Scheduled Task State:                 Enabled
+"#;
+        let s = parse_status_from_outputs(true, &xml, true, list, r"C:\Estus\estus.exe");
+        assert!(s.exists);
+        assert!(s.enabled);
+        assert_eq!(s.stored_exe_path.as_deref(), Some(r"C:\Estus\estus.exe"));
+        assert_eq!(s.working_directory.as_deref(), Some(r"C:\Estus"));
+        assert!(!s.has_battery_restrictions);
+        assert_eq!(s.last_run_time.as_deref(), Some("12/25/2026 9:00:00 AM"));
+        assert_eq!(s.last_result.as_deref(), Some("0"));
+        assert!(s.matches_current_exe);
+        assert!(s.self_heal_error.is_none());
+    }
+
+    #[test]
+    fn test_parse_status_from_outputs_battery_and_mismatch() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Settings>
+    <DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>D:\Old\estus.exe</Command>
+      <Arguments>--minimized</Arguments>
+    </Exec>
+  </Actions>
+</Task>"#;
+        let list = r#"
+Folder: \
+TaskName:                             \Estus
+Last Run Time:                        12/24/2026 8:30:15 PM
+Last Result:                          267009
+Task To Run:                          D:\Old\estus.exe --minimized
+"#;
+        let s = parse_status_from_outputs(true, xml, true, list, r"C:\New\estus.exe");
+        assert!(s.exists);
+        assert!(s.enabled);
+        assert_eq!(s.stored_exe_path.as_deref(), Some(r"D:\Old\estus.exe"));
+        assert!(s.working_directory.is_none());
+        assert!(s.has_battery_restrictions);
+        assert_eq!(s.last_run_time.as_deref(), Some("12/24/2026 8:30:15 PM"));
+        assert_eq!(s.last_result.as_deref(), Some("267009"));
+        assert!(!s.matches_current_exe);
+    }
+
+    #[test]
+    fn test_parse_status_from_outputs_missing() {
+        let s = parse_status_from_outputs(false, "", false, "", r"C:\Estus\estus.exe");
+        assert!(!s.exists);
+        assert!(!s.enabled);
+        assert!(!s.matches_current_exe);
+        assert!(s.stored_exe_path.is_none());
+        assert!(s.last_run_time.is_none());
+        assert!(s.last_result.is_none());
     }
 
     #[test]

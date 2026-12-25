@@ -1,12 +1,50 @@
 use anyhow::Result;
-use chrono::NaiveDate;
-use rusqlite::{params, Connection};
+use chrono::{NaiveDate, TimeZone};
+use rusqlite::{params, Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 
 use crate::smart::{DriveInfo, SmartSnapshot};
 
 /// Maximum elapsed seconds between consecutive snapshots before attributing writes to offline/gap.
 pub const GAP_THRESHOLD_SECS: i64 = 900;
+
+/// Hourly aggregated write volume (timestamp truncated to start of hour UTC).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HourlyWrites {
+    pub hour_ts: i64,
+    pub bytes: u64,
+}
+
+/// Detailed breakdown of SSD write activity for a single calendar day.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DayDetail {
+    pub day: NaiveDate,
+    pub total_bytes: u64,
+    pub top_processes: Vec<(String, u64)>,
+    pub top_folders: Vec<(String, u64)>,
+    pub hourly_writes: Vec<HourlyWrites>,
+}
+
+/// Temperature sample extracted from a SMART snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TemperaturePoint {
+    pub ts: i64,
+    pub temperature_c: i64,
+    pub warning_temp_time: Option<u64>,
+    pub critical_temp_time: Option<u64>,
+}
+
+/// Persisted alert record for spike, thermal, spare, or SMART health events.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AlertRecord {
+    pub id: i64,
+    pub ts: i64,
+    pub drive_id: Option<String>,
+    pub kind: String,
+    pub severity: String, // "info" | "warning" | "critical"
+    pub message: String,
+    pub acknowledged: bool,
+}
 
 /// Represents daily write totals partitioned into active writes (while Estus was running)
 /// and gap writes (while Estus was not running or between distant snapshots).
@@ -153,6 +191,74 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         );
     }
 
+    // Ensure v3 health/temperature columns exist on ssd_snapshots
+    let mut stmt_s = conn.prepare("PRAGMA table_info(ssd_snapshots)")?;
+    let s_cols: Vec<String> = stmt_s
+        .query_map([], |row| row.get(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    for col in &[
+        "temperature_c",
+        "warning_temp_time",
+        "critical_temp_time",
+        "media_errors",
+        "unsafe_shutdowns",
+        "critical_warning",
+        "error_log_entries",
+    ] {
+        if !s_cols.iter().any(|c| c == col) {
+            conn.execute(
+                &format!("ALTER TABLE ssd_snapshots ADD COLUMN {col} INTEGER"),
+                [],
+            )?;
+        }
+    }
+
+    // Create v3 tables and indexes idempotently
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS process_writes_hourly (
+             drive_id TEXT,
+             hour_ts INTEGER NOT NULL,
+             process_name TEXT NOT NULL,
+             bytes INTEGER NOT NULL,
+             source TEXT NOT NULL
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_pwh_unique
+             ON process_writes_hourly(COALESCE(drive_id, ''), hour_ts, process_name, source);
+         CREATE INDEX IF NOT EXISTS idx_pwh_hour_ts
+             ON process_writes_hourly(hour_ts);
+
+         CREATE TABLE IF NOT EXISTS folder_writes_daily (
+             day TEXT NOT NULL,
+             folder_path TEXT NOT NULL,
+             bytes INTEGER NOT NULL,
+             PRIMARY KEY (day, folder_path)
+         );
+         CREATE INDEX IF NOT EXISTS idx_fwd_day ON folder_writes_daily(day);
+
+         CREATE TABLE IF NOT EXISTS alerts (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             ts INTEGER NOT NULL,
+             drive_id TEXT,
+             kind TEXT NOT NULL,
+             severity TEXT NOT NULL,
+             message TEXT NOT NULL,
+             acknowledged INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts(ts);
+         CREATE INDEX IF NOT EXISTS idx_alerts_ack ON alerts(acknowledged);
+
+         CREATE TABLE IF NOT EXISTS alert_state (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL
+         );"
+    )?;
+
+    if user_version < 3 {
+        conn.execute("PRAGMA user_version = 3", [])?;
+        crate::logger::log_info("Database migrated to version 3 (v2 schema)");
+    }
+
     Ok(())
 }
 
@@ -249,6 +355,26 @@ pub fn update_drive_settings(
     Ok(())
 }
 
+/// Maps a SELECT row of the 14 standard `ssd_snapshots` columns into a `SmartSnapshot`.
+fn row_to_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<SmartSnapshot> {
+    Ok(SmartSnapshot {
+        ts: row.get(0)?,
+        data_units_written: row.get::<_, i64>(1)? as u64,
+        data_units_read: row.get::<_, i64>(2)? as u64,
+        percent_used: row.get::<_, u8>(3)?,
+        available_spare: row.get::<_, u8>(4)?,
+        power_on_hours: row.get::<_, i64>(5)? as u64,
+        power_cycles: row.get::<_, i64>(6)? as u64,
+        temperature_c: row.get::<_, Option<i64>>(7)?,
+        warning_temp_time: row.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
+        critical_temp_time: row.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u64),
+        media_errors: row.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+        unsafe_shutdowns: row.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
+        critical_warning: row.get::<_, Option<i64>>(12)?.map(|v| v.clamp(0, 255) as u8),
+        error_log_entries: row.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64),
+    })
+}
+
 /// Inserts a SMART snapshot record for a specific drive.
 /// Duplicate snapshots with identical (drive_id, ts) are cleanly ignored via INSERT OR IGNORE.
 pub fn insert_snapshot(conn: &Connection, drive_id: &str, snapshot: &SmartSnapshot) -> Result<()> {
@@ -261,8 +387,15 @@ pub fn insert_snapshot(conn: &Connection, drive_id: &str, snapshot: &SmartSnapsh
              percent_used,
              available_spare,
              power_on_hours,
-             power_cycles
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             power_cycles,
+             temperature_c,
+             warning_temp_time,
+             critical_temp_time,
+             media_errors,
+             unsafe_shutdowns,
+             critical_warning,
+             error_log_entries
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             snapshot.ts,
             drive_id,
@@ -272,6 +405,13 @@ pub fn insert_snapshot(conn: &Connection, drive_id: &str, snapshot: &SmartSnapsh
             snapshot.available_spare as i64,
             snapshot.power_on_hours as i64,
             snapshot.power_cycles as i64,
+            snapshot.temperature_c,
+            snapshot.warning_temp_time.map(|v| v as i64),
+            snapshot.critical_temp_time.map(|v| v as i64),
+            snapshot.media_errors.map(|v| v as i64),
+            snapshot.unsafe_shutdowns.map(|v| v as i64),
+            snapshot.critical_warning.map(|v| v as i64),
+            snapshot.error_log_entries.map(|v| v as i64),
         ],
     )?;
     Ok(())
@@ -409,24 +549,15 @@ pub fn top_processes(conn: &Connection, since_ts: i64, limit: u32) -> Result<Vec
 /// Retrieves the most recent SMART snapshot for a specified drive.
 pub fn latest_snapshot(conn: &Connection, drive_id: &str) -> Result<Option<SmartSnapshot>> {
     let mut stmt = conn.prepare(
-        "SELECT ts, data_units_written, data_units_read, percent_used, available_spare, power_on_hours, power_cycles
+        "SELECT ts, data_units_written, data_units_read, percent_used, available_spare, power_on_hours, power_cycles,
+                temperature_c, warning_temp_time, critical_temp_time, media_errors, unsafe_shutdowns, critical_warning, error_log_entries
          FROM ssd_snapshots
          WHERE drive_id = ?1
          ORDER BY ts DESC
          LIMIT 1"
     )?;
 
-    let mut rows = stmt.query_map(params![drive_id], |row| {
-        Ok(SmartSnapshot {
-            ts: row.get(0)?,
-            data_units_written: row.get::<_, i64>(1)? as u64,
-            data_units_read: row.get::<_, i64>(2)? as u64,
-            percent_used: row.get::<_, u8>(3)?,
-            available_spare: row.get::<_, u8>(4)?,
-            power_on_hours: row.get::<_, i64>(5)? as u64,
-            power_cycles: row.get::<_, i64>(6)? as u64,
-        })
-    })?;
+    let mut rows = stmt.query_map(params![drive_id], row_to_snapshot)?;
 
     if let Some(res) = rows.next() {
         Ok(Some(res?))
@@ -448,21 +579,172 @@ pub fn recent_snapshots(
     let mut result = Vec::new();
     if let Some(id) = drive_id {
         let mut stmt = conn.prepare(
-            "SELECT ts, data_units_written, data_units_read, percent_used, available_spare, power_on_hours, power_cycles
+            "SELECT ts, data_units_written, data_units_read, percent_used, available_spare, power_on_hours, power_cycles,
+                    temperature_c, warning_temp_time, critical_temp_time, media_errors, unsafe_shutdowns, critical_warning, error_log_entries
              FROM ssd_snapshots
              WHERE drive_id = ?1
              ORDER BY ts DESC
              LIMIT ?2"
         )?;
-        let rows = stmt.query_map(params![id, n], |row| {
-            Ok(SmartSnapshot {
-                ts: row.get(0)?,
-                data_units_written: row.get::<_, i64>(1)? as u64,
-                data_units_read: row.get::<_, i64>(2)? as u64,
-                percent_used: row.get::<_, u8>(3)?,
-                available_spare: row.get::<_, u8>(4)?,
-                power_on_hours: row.get::<_, i64>(5)? as u64,
-                power_cycles: row.get::<_, i64>(6)? as u64,
+        let rows = stmt.query_map(params![id, n], row_to_snapshot)?;
+        for row in rows {
+            result.push(row?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT ts, data_units_written, data_units_read, percent_used, available_spare, power_on_hours, power_cycles,
+                    temperature_c, warning_temp_time, critical_temp_time, media_errors, unsafe_shutdowns, critical_warning, error_log_entries
+             FROM ssd_snapshots
+             ORDER BY ts DESC
+             LIMIT ?1"
+        )?;
+        let rows = stmt.query_map(params![n], row_to_snapshot)?;
+        for row in rows {
+            result.push(row?);
+        }
+    }
+    Ok(result)
+}
+
+/// Retrieves all SMART snapshots ordered chronologically, paired with their `drive_id`.
+pub fn all_snapshots(
+    conn: &Connection,
+    drive_id: Option<&str>,
+) -> Result<Vec<(String, SmartSnapshot)>> {
+    let mut result = Vec::new();
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, SmartSnapshot)> {
+        let id: String = row.get(14)?;
+        Ok((id, row_to_snapshot(row)?))
+    };
+
+    if let Some(id) = drive_id {
+        let mut stmt = conn.prepare(
+            "SELECT ts, data_units_written, data_units_read, percent_used, available_spare, power_on_hours, power_cycles,
+                    temperature_c, warning_temp_time, critical_temp_time, media_errors, unsafe_shutdowns, critical_warning, error_log_entries,
+                    COALESCE(drive_id, '')
+             FROM ssd_snapshots
+             WHERE drive_id = ?1
+             ORDER BY ts ASC"
+        )?;
+        let rows = stmt.query_map(params![id], map_row)?;
+        for row in rows {
+            result.push(row?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT ts, data_units_written, data_units_read, percent_used, available_spare, power_on_hours, power_cycles,
+                    temperature_c, warning_temp_time, critical_temp_time, media_errors, unsafe_shutdowns, critical_warning, error_log_entries,
+                    COALESCE(drive_id, '')
+             FROM ssd_snapshots
+             ORDER BY ts ASC"
+        )?;
+        let rows = stmt.query_map([], map_row)?;
+        for row in rows {
+            result.push(row?);
+        }
+    }
+    Ok(result)
+}
+
+/// Batch-upserts hourly process write bytes, truncating `hour_ts` to start of the hour UTC.
+pub fn upsert_process_writes_hourly(
+    conn: &Connection,
+    drive_id: Option<&str>,
+    hour_ts: i64,
+    source: &str,
+    entries: &[(String, u64)],
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let aligned_hour = hour_ts.div_euclid(3600) * 3600;
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO process_writes_hourly (drive_id, hour_ts, process_name, bytes, source)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(COALESCE(drive_id, ''), hour_ts, process_name, source)
+             DO UPDATE SET bytes = bytes + excluded.bytes",
+        )?;
+        for (proc_name, bytes) in entries {
+            stmt.execute(params![
+                drive_id,
+                aligned_hour,
+                proc_name,
+                *bytes as i64,
+                source,
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Batch-upserts daily folder write totals and caps retained folders for `day` to the top `max_folders_per_day`.
+pub fn upsert_folder_writes_daily(
+    conn: &Connection,
+    day: NaiveDate,
+    entries: &[(String, u64)],
+    max_folders_per_day: usize,
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let day_str = day.format("%Y-%m-%d").to_string();
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO folder_writes_daily (day, folder_path, bytes)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(day, folder_path)
+             DO UPDATE SET bytes = bytes + excluded.bytes",
+        )?;
+        for (folder, bytes) in entries {
+            stmt.execute(params![day_str, folder, *bytes as i64])?;
+        }
+    }
+    if max_folders_per_day > 0 {
+        tx.execute(
+            "DELETE FROM folder_writes_daily
+             WHERE day = ?1
+               AND folder_path NOT IN (
+                   SELECT folder_path FROM folder_writes_daily
+                   WHERE day = ?1
+                   ORDER BY bytes DESC, folder_path ASC
+                   LIMIT ?2
+               )",
+            params![day_str, max_folders_per_day as i64],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Aggregates hourly process write totals over the last `days` days, ordered ascending by `hour_ts`.
+pub fn hourly_writes(
+    conn: &Connection,
+    drive_id: Option<&str>,
+    days: u32,
+) -> Result<Vec<HourlyWrites>> {
+    if days == 0 {
+        return Ok(Vec::new());
+    }
+    let now_ts = chrono::Utc::now().timestamp();
+    let cutoff_ts = (now_ts - (days as i64) * 86_400).div_euclid(3600) * 3600;
+    let mut result = Vec::new();
+
+    if let Some(id) = drive_id {
+        let mut stmt = conn.prepare(
+            "SELECT hour_ts, SUM(bytes)
+             FROM process_writes_hourly
+             WHERE drive_id = ?1 AND hour_ts >= ?2
+             GROUP BY hour_ts
+             ORDER BY hour_ts ASC",
+        )?;
+        let rows = stmt.query_map(params![id, cutoff_ts], |row| {
+            Ok(HourlyWrites {
+                hour_ts: row.get(0)?,
+                bytes: row.get::<_, i64>(1)?.max(0) as u64,
             })
         })?;
         for row in rows {
@@ -470,27 +752,415 @@ pub fn recent_snapshots(
         }
     } else {
         let mut stmt = conn.prepare(
-            "SELECT ts, data_units_written, data_units_read, percent_used, available_spare, power_on_hours, power_cycles
-             FROM ssd_snapshots
-             ORDER BY ts DESC
-             LIMIT ?1"
+            "SELECT hour_ts, SUM(bytes)
+             FROM process_writes_hourly
+             WHERE hour_ts >= ?1
+             GROUP BY hour_ts
+             ORDER BY hour_ts ASC",
         )?;
-        let rows = stmt.query_map(params![n], |row| {
-            Ok(SmartSnapshot {
-                ts: row.get(0)?,
-                data_units_written: row.get::<_, i64>(1)? as u64,
-                data_units_read: row.get::<_, i64>(2)? as u64,
-                percent_used: row.get::<_, u8>(3)?,
-                available_spare: row.get::<_, u8>(4)?,
-                power_on_hours: row.get::<_, i64>(5)? as u64,
-                power_cycles: row.get::<_, i64>(6)? as u64,
+        let rows = stmt.query_map(params![cutoff_ts], |row| {
+            Ok(HourlyWrites {
+                hour_ts: row.get(0)?,
+                bytes: row.get::<_, i64>(1)?.max(0) as u64,
             })
         })?;
         for row in rows {
             result.push(row?);
         }
     }
+
     Ok(result)
+}
+
+/// Returns detailed write breakdown (SMART total, top processes, top folders, hourly buckets) for a single day.
+pub fn day_detail(
+    conn: &Connection,
+    drive_id: Option<&str>,
+    day: NaiveDate,
+) -> Result<DayDetail> {
+    let day_start_ts = chrono::Utc
+        .from_utc_datetime(&day.and_hms_opt(0, 0, 0).expect("valid midnight"))
+        .timestamp();
+    let day_end_ts = day_start_ts + 86_400;
+    let day_str = day.format("%Y-%m-%d").to_string();
+
+    // Total bytes from SMART daily_writes (spanning back far enough to cover `day`)
+    let today = chrono::Local::now().date_naive();
+    let span_days = (today - day).num_days().max(0) as u32 + 2;
+    let total_bytes = daily_writes(conn, drive_id, span_days)?
+        .into_iter()
+        .find(|dw| dw.date == day)
+        .map(|dw| dw.total_bytes())
+        .unwrap_or(0);
+
+    // Top processes from hourly table (with optional drive filter)
+    let mut top_processes = Vec::new();
+    if let Some(id) = drive_id {
+        let mut stmt = conn.prepare(
+            "SELECT process_name, SUM(bytes) AS total
+             FROM process_writes_hourly
+             WHERE drive_id = ?1 AND hour_ts >= ?2 AND hour_ts < ?3
+             GROUP BY process_name
+             ORDER BY total DESC
+             LIMIT 20",
+        )?;
+        let rows = stmt.query_map(params![id, day_start_ts, day_end_ts], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+        })?;
+        for row in rows {
+            top_processes.push(row?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT process_name, SUM(bytes) AS total
+             FROM process_writes_hourly
+             WHERE hour_ts >= ?1 AND hour_ts < ?2
+             GROUP BY process_name
+             ORDER BY total DESC
+             LIMIT 20",
+        )?;
+        let rows = stmt.query_map(params![day_start_ts, day_end_ts], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+        })?;
+        for row in rows {
+            top_processes.push(row?);
+        }
+    }
+
+    // Hourly writes for this day
+    let mut day_hourly = Vec::new();
+    if let Some(id) = drive_id {
+        let mut stmt = conn.prepare(
+            "SELECT hour_ts, SUM(bytes)
+             FROM process_writes_hourly
+             WHERE drive_id = ?1 AND hour_ts >= ?2 AND hour_ts < ?3
+             GROUP BY hour_ts
+             ORDER BY hour_ts ASC",
+        )?;
+        let rows = stmt.query_map(params![id, day_start_ts, day_end_ts], |row| {
+            Ok(HourlyWrites {
+                hour_ts: row.get(0)?,
+                bytes: row.get::<_, i64>(1)?.max(0) as u64,
+            })
+        })?;
+        for row in rows {
+            day_hourly.push(row?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT hour_ts, SUM(bytes)
+             FROM process_writes_hourly
+             WHERE hour_ts >= ?1 AND hour_ts < ?2
+             GROUP BY hour_ts
+             ORDER BY hour_ts ASC",
+        )?;
+        let rows = stmt.query_map(params![day_start_ts, day_end_ts], |row| {
+            Ok(HourlyWrites {
+                hour_ts: row.get(0)?,
+                bytes: row.get::<_, i64>(1)?.max(0) as u64,
+            })
+        })?;
+        for row in rows {
+            day_hourly.push(row?);
+        }
+    }
+
+    // Top folders for this day
+    let mut stmt_f = conn.prepare(
+        "SELECT folder_path, bytes
+         FROM folder_writes_daily
+         WHERE day = ?1
+         ORDER BY bytes DESC, folder_path ASC
+         LIMIT 20",
+    )?;
+    let mut top_folders = Vec::new();
+    let f_rows = stmt_f.query_map(params![day_str], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+    })?;
+    for row in f_rows {
+        top_folders.push(row?);
+    }
+
+    Ok(DayDetail {
+        day,
+        total_bytes,
+        top_processes,
+        top_folders,
+        hourly_writes: day_hourly,
+    })
+}
+
+/// Retrieves temperature history points from `ssd_snapshots` over the last `days` days.
+pub fn temperature_history(
+    conn: &Connection,
+    drive_id: Option<&str>,
+    days: u32,
+) -> Result<Vec<TemperaturePoint>> {
+    if days == 0 {
+        return Ok(Vec::new());
+    }
+    let cutoff_ts = chrono::Utc::now().timestamp() - (days as i64) * 86_400;
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<TemperaturePoint> {
+        Ok(TemperaturePoint {
+            ts: row.get(0)?,
+            temperature_c: row.get(1)?,
+            warning_temp_time: row.get::<_, Option<i64>>(2)?.map(|v| v.max(0) as u64),
+            critical_temp_time: row.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u64),
+        })
+    };
+
+    let mut result = Vec::new();
+    if let Some(id) = drive_id {
+        let mut stmt = conn.prepare(
+            "SELECT ts, temperature_c, warning_temp_time, critical_temp_time
+             FROM ssd_snapshots
+             WHERE drive_id = ?1 AND temperature_c IS NOT NULL AND ts >= ?2
+             ORDER BY ts ASC",
+        )?;
+        let rows = stmt.query_map(params![id, cutoff_ts], map_row)?;
+        for row in rows {
+            result.push(row?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT ts, temperature_c, warning_temp_time, critical_temp_time
+             FROM ssd_snapshots
+             WHERE temperature_c IS NOT NULL AND ts >= ?1
+             ORDER BY ts ASC",
+        )?;
+        let rows = stmt.query_map(params![cutoff_ts], map_row)?;
+        for row in rows {
+            result.push(row?);
+        }
+    }
+    Ok(result)
+}
+
+/// Returns top folders by cumulative bytes written since `since_day` (inclusive).
+pub fn top_folders(
+    conn: &Connection,
+    since_day: NaiveDate,
+    limit: u32,
+) -> Result<Vec<(String, u64)>> {
+    let since_str = since_day.format("%Y-%m-%d").to_string();
+    let mut stmt = conn.prepare(
+        "SELECT folder_path, SUM(bytes) AS total
+         FROM folder_writes_daily
+         WHERE day >= ?1
+         GROUP BY folder_path
+         ORDER BY total DESC, folder_path ASC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![since_str, limit], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+    })?;
+    let mut result = Vec::new();
+    for row in rows {
+        result.push(row?);
+    }
+    Ok(result)
+}
+
+/// Inserts a new alert record and returns its row id.
+pub fn insert_alert(
+    conn: &Connection,
+    ts: i64,
+    drive_id: Option<&str>,
+    kind: &str,
+    severity: &str,
+    message: &str,
+) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO alerts (ts, drive_id, kind, severity, message, acknowledged)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+        params![ts, drive_id, kind, severity, message],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Retrieves the most recent alerts, ordered newest first.
+pub fn recent_alerts(conn: &Connection, limit: u32) -> Result<Vec<AlertRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, ts, drive_id, kind, severity, message, acknowledged
+         FROM alerts
+         ORDER BY ts DESC, id DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit], |row| {
+        Ok(AlertRecord {
+            id: row.get(0)?,
+            ts: row.get(1)?,
+            drive_id: row.get(2)?,
+            kind: row.get(3)?,
+            severity: row.get(4)?,
+            message: row.get(5)?,
+            acknowledged: row.get::<_, i64>(6)? != 0,
+        })
+    })?;
+    let mut result = Vec::new();
+    for row in rows {
+        result.push(row?);
+    }
+    Ok(result)
+}
+
+/// Returns `(warning_count, critical_count)` for unacknowledged alerts.
+pub fn unacknowledged_alert_counts(conn: &Connection) -> Result<(u32, u32)> {
+    let warn_count: u32 = conn.query_row(
+        "SELECT COUNT(*) FROM alerts WHERE acknowledged = 0 AND severity = 'warning'",
+        [],
+        |r| r.get(0),
+    )?;
+    let crit_count: u32 = conn.query_row(
+        "SELECT COUNT(*) FROM alerts WHERE acknowledged = 0 AND severity = 'critical'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok((warn_count, crit_count))
+}
+
+/// Marks a single alert as acknowledged.
+pub fn mark_alert_acknowledged(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE alerts SET acknowledged = 1 WHERE id = ?1",
+        params![id],
+    )?;
+    Ok(())
+}
+
+/// Marks all unacknowledged alerts as acknowledged.
+pub fn acknowledge_all_alerts(conn: &Connection) -> Result<()> {
+    conn.execute("UPDATE alerts SET acknowledged = 1 WHERE acknowledged = 0", [])?;
+    Ok(())
+}
+
+/// Reads a value from `alert_state` by key.
+pub fn get_alert_state(conn: &Connection, key: &str) -> Result<Option<String>> {
+    let mut stmt = conn.prepare("SELECT value FROM alert_state WHERE key = ?1")?;
+    let mut rows = stmt.query_map(params![key], |row| row.get::<_, String>(0))?;
+    Ok(rows.next().transpose()?)
+}
+
+/// Inserts or updates a key/value entry in `alert_state`.
+pub fn set_alert_state(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO alert_state (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+/// Creates a consistent backup of the SQLite database at `dest` using `VACUUM INTO`.
+pub fn backup_to(conn: &Connection, dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    if dest.exists() {
+        std::fs::remove_file(dest)?;
+    }
+    let dest_str = dest
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Backup destination path is not valid UTF-8"))?;
+    conn.execute("VACUUM INTO ?1", params![dest_str])?;
+    Ok(())
+}
+
+/// Validates a SQLite backup file by opening it read-only, running `PRAGMA integrity_check`,
+/// and confirming that all required Estus tables are present.
+pub fn validate_backup_file(path: &Path) -> Result<()> {
+    if !path.is_file() {
+        anyhow::bail!("Backup file does not exist: {}", path.display());
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if integrity != "ok" {
+        anyhow::bail!("Backup integrity check failed: {integrity}");
+    }
+
+    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
+    let tables: std::collections::HashSet<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    for required in &[
+        "drives",
+        "ssd_snapshots",
+        "process_writes",
+        "process_writes_hourly",
+        "folder_writes_daily",
+        "alerts",
+        "alert_state",
+    ] {
+        if !tables.contains(*required) {
+            anyhow::bail!("Backup file is missing required table: {required}");
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates `src` and safely replaces `target_db_path` via temp copy + atomic rename.
+pub fn restore_from(src: &Path, target_db_path: &Path) -> Result<()> {
+    validate_backup_file(src)?;
+    if let Some(parent) = target_db_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let temp_path = target_db_path.with_extension("db.restore_tmp");
+    std::fs::copy(src, &temp_path)?;
+
+    // Clean up stale WAL/SHM sidecar files if present so the restored DB opens cleanly
+    let wal_path = PathBuf::from(format!("{}-wal", target_db_path.display()));
+    let shm_path = PathBuf::from(format!("{}-shm", target_db_path.display()));
+    let _ = std::fs::remove_file(&wal_path);
+    let _ = std::fs::remove_file(&shm_path);
+
+    if let Err(e) = std::fs::rename(&temp_path, target_db_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Prunes old records across `process_writes`, `process_writes_hourly`, `folder_writes_daily`,
+/// and acknowledged `alerts` older than `retention_days`.
+pub fn prune(conn: &Connection, retention_days: u32) -> Result<()> {
+    let now_ts = chrono::Utc::now().timestamp();
+    let cutoff_ts = now_ts - (retention_days as i64) * 86_400;
+    let cutoff_day = (chrono::Utc::now().date_naive()
+        - chrono::Duration::days(retention_days as i64))
+    .format("%Y-%m-%d")
+    .to_string();
+
+    conn.execute("DELETE FROM process_writes WHERE ts < ?1", params![cutoff_ts])?;
+    conn.execute(
+        "DELETE FROM process_writes_hourly WHERE hour_ts < ?1",
+        params![cutoff_ts],
+    )?;
+    conn.execute(
+        "DELETE FROM folder_writes_daily WHERE day < ?1",
+        params![cutoff_day],
+    )?;
+    conn.execute(
+        "DELETE FROM alerts WHERE acknowledged = 1 AND ts < ?1",
+        params![cutoff_ts],
+    )?;
+    Ok(())
+}
+
+/// Returns the current size of the primary SQLite database file on disk, or 0 if unavailable.
+pub fn db_file_size_bytes() -> u64 {
+    get_db_path()
+        .ok()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0)
 }
 
 /// Prunes process write records older than `days` days.
@@ -775,6 +1445,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 5,
+            ..Default::default()
         };
         insert_snapshot(&conn, "drive1", &s1)?;
 
@@ -786,6 +1457,7 @@ mod tests {
             available_spare: 99,
             power_on_hours: 20,
             power_cycles: 6,
+            ..Default::default()
         };
         insert_snapshot(&conn, "drive1", &s2)?;
 
@@ -797,6 +1469,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 15,
             power_cycles: 5,
+            ..Default::default()
         };
         insert_snapshot(&conn, "drive2", &s3)?;
 
@@ -900,6 +1573,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 2,
+            ..Default::default()
         })?;
         insert_snapshot(&conn, "drive1", &SmartSnapshot {
             ts: now - day_sec,
@@ -909,6 +1583,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 34,
             power_cycles: 2,
+            ..Default::default()
         })?;
         insert_snapshot(&conn, "drive1", &SmartSnapshot {
             ts: now,
@@ -918,6 +1593,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 58,
             power_cycles: 2,
+            ..Default::default()
         })?;
 
         // Drive 2:
@@ -931,6 +1607,7 @@ mod tests {
             available_spare: 98,
             power_on_hours: 100,
             power_cycles: 5,
+            ..Default::default()
         })?;
         insert_snapshot(&conn, "drive2", &SmartSnapshot {
             ts: now,
@@ -940,6 +1617,7 @@ mod tests {
             available_spare: 98,
             power_on_hours: 124,
             power_cycles: 5,
+            ..Default::default()
         })?;
 
         // Query drive 1 specifically
@@ -976,6 +1654,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 1,
+            ..Default::default()
         };
         let s1 = SmartSnapshot {
             ts: now - 300,
@@ -985,6 +1664,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 1,
+            ..Default::default()
         };
         let s2 = SmartSnapshot {
             ts: now,
@@ -994,6 +1674,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 1,
+            ..Default::default()
         };
 
         insert_snapshot(&conn, "drive_norm", &s0)?;
@@ -1022,6 +1703,7 @@ mod tests {
             available_spare: 95,
             power_on_hours: 100,
             power_cycles: 10,
+            ..Default::default()
         };
 
         insert_snapshot(&conn, "drive_baseline", &s0)?;
@@ -1046,6 +1728,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 1,
+            ..Default::default()
         })?;
 
         // Snapshot 1: reset/wrap (200 units < 1000 units -> delta ignored)
@@ -1057,6 +1740,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 1,
+            ..Default::default()
         })?;
 
         // Snapshot 2: subsequent normal write (+50 units from 200 to 250)
@@ -1068,6 +1752,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 1,
+            ..Default::default()
         })?;
 
         let writes = daily_writes(&conn, Some("drive_reset"), 7)?;
@@ -1093,6 +1778,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 1,
+            ..Default::default()
         })?;
 
         // Snapshot 1: 300s later (<= 900s) -> active writes
@@ -1104,6 +1790,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 1,
+            ..Default::default()
         })?;
 
         // Snapshot 2: 2400s later (> 900s GAP_THRESHOLD_SECS) -> gap writes (while Estus wasn't running)
@@ -1115,6 +1802,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 1,
+            ..Default::default()
         })?;
 
         // Snapshot 3: 300s later (<= 900s) -> active writes again
@@ -1126,6 +1814,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 1,
+            ..Default::default()
         })?;
 
         let writes = daily_writes(&conn, Some("drive_gap"), 7)?;
@@ -1169,6 +1858,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 1,
+            ..Default::default()
         })?;
 
         // Snapshot on yesterday evening (+50 units)
@@ -1180,6 +1870,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 1,
+            ..Default::default()
         })?;
 
         // Snapshot across midnight on today early (+80 units, 600s after previous <= 900s)
@@ -1191,6 +1882,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 1,
+            ..Default::default()
         })?;
 
         let writes = daily_writes(&conn, Some("drive_tz"), 7)?;
@@ -1239,6 +1931,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 2,
+            ..Default::default()
         };
 
         // First insertion should succeed
@@ -1257,6 +1950,7 @@ mod tests {
             available_spare: 90,
             power_on_hours: 20,
             power_cycles: 4,
+            ..Default::default()
         };
 
         // Second insertion must succeed without error (ignored)
@@ -1335,7 +2029,7 @@ mod tests {
 
         // Verify version bumped to 2
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
 
         // Verify legacy process writes were purged
         let count_procs_after: i64 = conn.query_row("SELECT COUNT(*) FROM process_writes", [], |r| r.get(0))?;
@@ -1376,6 +2070,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 1,
+            ..Default::default()
         })?;
         insert_snapshot(&conn, "drive1", &SmartSnapshot {
             ts: now - 2000,
@@ -1385,6 +2080,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 11,
             power_cycles: 1,
+            ..Default::default()
         })?;
         insert_snapshot(&conn, "drive1", &SmartSnapshot {
             ts: now - 1000,
@@ -1394,6 +2090,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 12,
             power_cycles: 1,
+            ..Default::default()
         })?;
 
         insert_snapshot(&conn, "drive2", &SmartSnapshot {
@@ -1404,6 +2101,7 @@ mod tests {
             available_spare: 99,
             power_on_hours: 50,
             power_cycles: 2,
+            ..Default::default()
         })?;
         insert_snapshot(&conn, "drive2", &SmartSnapshot {
             ts: now - 500,
@@ -1413,6 +2111,7 @@ mod tests {
             available_spare: 99,
             power_on_hours: 51,
             power_cycles: 2,
+            ..Default::default()
         })?;
 
         let snap_count_before: i64 = conn.query_row("SELECT COUNT(*) FROM ssd_snapshots", [], |r| r.get(0))?;
@@ -1450,6 +2149,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 13,
             power_cycles: 1,
+            ..Default::default()
         })?;
         let dw_after = daily_writes(&conn, Some("drive1"), 30)?;
         assert_eq!(dw_after.len(), 1);
@@ -1490,6 +2190,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 1,
+            ..Default::default()
         })?;
 
         // Snapshot 2: 300s later (< 900s, normal interval)
@@ -1502,6 +2203,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 10,
             power_cycles: 1,
+            ..Default::default()
         })?;
 
         let intervals = get_intervals_24h(&conn, Some("drive1"))?;
@@ -1542,6 +2244,7 @@ mod tests {
             available_spare: 99,
             power_on_hours: 20,
             power_cycles: 2,
+            ..Default::default()
         })?;
 
         // Snapshot 2: 2000s later (> 900s GAP_THRESHOLD_SECS -> "app not running")
@@ -1554,6 +2257,7 @@ mod tests {
             available_spare: 99,
             power_on_hours: 20,
             power_cycles: 2,
+            ..Default::default()
         })?;
 
         let intervals = get_intervals_24h(&conn, Some("drive1"))?;
@@ -1580,6 +2284,7 @@ mod tests {
             available_spare: 98,
             power_on_hours: 100,
             power_cycles: 10,
+            ..Default::default()
         })?;
 
         // First snapshot within the 24h window (now - 85,000s).
@@ -1593,6 +2298,7 @@ mod tests {
             available_spare: 98,
             power_on_hours: 101,
             power_cycles: 10,
+            ..Default::default()
         })?;
 
         // Second snapshot within 24h window (now - 84,500s).
@@ -1605,6 +2311,7 @@ mod tests {
             available_spare: 98,
             power_on_hours: 101,
             power_cycles: 10,
+            ..Default::default()
         })?;
 
         let intervals = get_intervals_24h(&conn, Some("drive1"))?;
@@ -1639,6 +2346,7 @@ mod tests {
             available_spare: 95,
             power_on_hours: 50,
             power_cycles: 5,
+            ..Default::default()
         })?;
 
         // Snapshot 2: counter reset / drive swap (written drops to 500)
@@ -1650,6 +2358,7 @@ mod tests {
             available_spare: 100,
             power_on_hours: 1,
             power_cycles: 1,
+            ..Default::default()
         })?;
 
         let intervals = get_intervals_24h(&conn, Some("drive1"))?;
@@ -1661,6 +2370,333 @@ mod tests {
         // Counter reset must produce delta_gb = 0.0
         assert_eq!(intervals[1].raw_data_units_written, 500);
         assert_eq!(intervals[1].delta_gb, 0.0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_migration_v2_to_v3_preserves_snapshots_and_creates_tables() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "PRAGMA user_version = 2;
+             CREATE TABLE drives (
+                 id TEXT PRIMARY KEY,
+                 serial TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 capacity_bytes INTEGER NOT NULL,
+                 nickname TEXT,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 protocol TEXT DEFAULT '',
+                 device_path TEXT DEFAULT ''
+             );
+             CREATE TABLE ssd_snapshots (
+                 ts INTEGER NOT NULL,
+                 drive_id TEXT,
+                 data_units_written INTEGER NOT NULL,
+                 data_units_read INTEGER NOT NULL,
+                 percent_used INTEGER NOT NULL,
+                 available_spare INTEGER NOT NULL,
+                 power_on_hours INTEGER NOT NULL,
+                 power_cycles INTEGER NOT NULL
+             );
+             CREATE TABLE process_writes (
+                 ts INTEGER NOT NULL,
+                 process_name TEXT NOT NULL,
+                 bytes_delta INTEGER NOT NULL
+             );
+             INSERT INTO ssd_snapshots (ts, drive_id, data_units_written, data_units_read, percent_used, available_spare, power_on_hours, power_cycles)
+             VALUES (1700000000, 'drive1', 500, 250, 3, 98, 100, 12);",
+        )?;
+
+        init_schema(&conn)?;
+
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, 3);
+
+        // Existing snapshot preserved with NULL/None for new health fields
+        let snap = latest_snapshot(&conn, "drive1")?.expect("preserved snapshot");
+        assert_eq!(snap.ts, 1_700_000_000);
+        assert_eq!(snap.data_units_written, 500);
+        assert_eq!(snap.temperature_c, None);
+        assert_eq!(snap.media_errors, None);
+        assert_eq!(snap.critical_warning, None);
+
+        // New snapshot with health fields round-trips
+        let s2 = SmartSnapshot {
+            ts: 1_700_000_300,
+            data_units_written: 520,
+            data_units_read: 260,
+            percent_used: 3,
+            available_spare: 98,
+            power_on_hours: 100,
+            power_cycles: 12,
+            temperature_c: Some(47),
+            warning_temp_time: Some(5),
+            critical_temp_time: Some(0),
+            media_errors: Some(1),
+            unsafe_shutdowns: Some(4),
+            critical_warning: Some(2),
+            error_log_entries: Some(9),
+        };
+        insert_snapshot(&conn, "drive1", &s2)?;
+        let loaded = latest_snapshot(&conn, "drive1")?.expect("new snapshot");
+        assert_eq!(loaded, s2);
+
+        // Verify all new tables exist
+        let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
+        let tables: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        for t in &[
+            "process_writes_hourly",
+            "folder_writes_daily",
+            "alerts",
+            "alert_state",
+        ] {
+            assert!(tables.contains(&t.to_string()), "missing table {t}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_process_writes_hourly_upsert_and_query() -> Result<()> {
+        let conn = create_test_db();
+        let now_hour = (chrono::Utc::now().timestamp() / 3600) * 3600;
+
+        // First upsert with NULL drive_id and non-aligned timestamp
+        upsert_process_writes_hourly(
+            &conn,
+            None,
+            now_hour + 123,
+            "etw",
+            &[("cargo.exe".into(), 1000), ("chrome.exe".into(), 500)],
+        )?;
+        // Second upsert adds to existing NULL drive_id row instead of inserting duplicate
+        upsert_process_writes_hourly(
+            &conn,
+            None,
+            now_hour + 456,
+            "etw",
+            &[("cargo.exe".into(), 2000)],
+        )?;
+        // Upsert with specific drive_id
+        upsert_process_writes_hourly(
+            &conn,
+            Some("drive1"),
+            now_hour,
+            "etw",
+            &[("steam.exe".into(), 4000)],
+        )?;
+
+        let all = hourly_writes(&conn, None, 1)?;
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].hour_ts, now_hour);
+        assert_eq!(all[0].bytes, 1000 + 500 + 2000 + 4000);
+
+        let d1 = hourly_writes(&conn, Some("drive1"), 1)?;
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d1[0].bytes, 4000);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_folder_writes_daily_capping_and_top_folders() -> Result<()> {
+        let conn = create_test_db();
+        let today = chrono::Utc::now().date_naive();
+
+        upsert_folder_writes_daily(
+            &conn,
+            today,
+            &[
+                ("C:\\a".into(), 100),
+                ("C:\\b".into(), 500),
+                ("C:\\c".into(), 300),
+                ("C:\\d".into(), 200),
+            ],
+            2, // Keep top 2
+        )?;
+
+        let top = top_folders(&conn, today, 10)?;
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0], ("C:\\b".to_string(), 500));
+        assert_eq!(top[1], ("C:\\c".to_string(), 300));
+
+        // Add more bytes to C:\b
+        upsert_folder_writes_daily(&conn, today, &[("C:\\b".into(), 250)], 2)?;
+        let top2 = top_folders(&conn, today, 10)?;
+        assert_eq!(top2[0], ("C:\\b".to_string(), 750));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_day_detail_and_temperature_history() -> Result<()> {
+        let conn = create_test_db();
+        let today_utc = chrono::Utc::now().date_naive();
+        let hour_ts = chrono::Utc
+            .from_utc_datetime(&today_utc.and_hms_opt(12, 0, 0).unwrap())
+            .timestamp();
+
+        upsert_process_writes_hourly(
+            &conn,
+            Some("drive1"),
+            hour_ts,
+            "etw",
+            &[("rustc.exe".into(), 8_000_000), ("git.exe".into(), 1_000_000)],
+        )?;
+        upsert_folder_writes_daily(
+            &conn,
+            today_utc,
+            &[("D:\\target".into(), 8_000_000)],
+            50,
+        )?;
+
+        let detail = day_detail(&conn, Some("drive1"), today_utc)?;
+        assert_eq!(detail.day, today_utc);
+        assert_eq!(detail.top_processes[0], ("rustc.exe".to_string(), 8_000_000));
+        assert_eq!(detail.top_folders[0], ("D:\\target".to_string(), 8_000_000));
+        assert_eq!(detail.hourly_writes.len(), 1);
+        assert_eq!(detail.hourly_writes[0].bytes, 9_000_000);
+
+        let now = chrono::Utc::now().timestamp();
+        insert_snapshot(
+            &conn,
+            "drive1",
+            &SmartSnapshot {
+                ts: now - 300,
+                data_units_written: 100,
+                temperature_c: Some(42),
+                warning_temp_time: Some(0),
+                critical_temp_time: Some(0),
+                ..Default::default()
+            },
+        )?;
+        insert_snapshot(
+            &conn,
+            "drive1",
+            &SmartSnapshot {
+                ts: now,
+                data_units_written: 110,
+                temperature_c: None, // Should be skipped by temperature_history
+                ..Default::default()
+            },
+        )?;
+
+        let temps = temperature_history(&conn, Some("drive1"), 7)?;
+        assert_eq!(temps.len(), 1);
+        assert_eq!(temps[0].temperature_c, 42);
+        assert_eq!(temps[0].warning_temp_time, Some(0));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_alerts_and_alert_state_roundtrip() -> Result<()> {
+        let conn = create_test_db();
+
+        let id1 = insert_alert(&conn, 1000, Some("drive1"), "spike", "warning", "12 GB in 10m")?;
+        let id2 = insert_alert(&conn, 2000, Some("drive1"), "temp", "critical", "82 C")?;
+        let _id3 = insert_alert(&conn, 3000, None, "info", "info", "check complete")?;
+
+        assert_eq!(unacknowledged_alert_counts(&conn)?, (1, 1));
+
+        let recent = recent_alerts(&conn, 10)?;
+        assert_eq!(recent.len(), 3);
+        assert_eq!(recent[0].kind, "info");
+        assert_eq!(recent[1].id, id2);
+        assert!(!recent[1].acknowledged);
+
+        mark_alert_acknowledged(&conn, id1)?;
+        assert_eq!(unacknowledged_alert_counts(&conn)?, (0, 1));
+
+        acknowledge_all_alerts(&conn)?;
+        assert_eq!(unacknowledged_alert_counts(&conn)?, (0, 0));
+
+        assert_eq!(get_alert_state(&conn, "last_spike_ts")?, None);
+        set_alert_state(&conn, "last_spike_ts", "1700000000")?;
+        assert_eq!(
+            get_alert_state(&conn, "last_spike_ts")?,
+            Some("1700000000".to_string())
+        );
+        set_alert_state(&conn, "last_spike_ts", "1700000900")?;
+        assert_eq!(
+            get_alert_state(&conn, "last_spike_ts")?,
+            Some("1700000900".to_string())
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_backup_validate_and_restore() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("estus_backup_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        let src_db = dir.join("src.db");
+        let backup_db = dir.join("backup.db");
+        let target_db = dir.join("target.db");
+        let bad_file = dir.join("bad.db");
+
+        {
+            let conn = open_db(&src_db)?;
+            insert_alert(&conn, 1234, Some("d1"), "spike", "warning", "hello")?;
+            backup_to(&conn, &backup_db)?;
+        }
+
+        validate_backup_file(&backup_db)?;
+
+        // Reject invalid file
+        std::fs::write(&bad_file, b"not a sqlite database")?;
+        assert!(validate_backup_file(&bad_file).is_err());
+        assert!(restore_from(&bad_file, &target_db).is_err());
+
+        // Restore valid backup
+        restore_from(&backup_db, &target_db)?;
+        let restored = open_db(&target_db)?;
+        let alerts = recent_alerts(&restored, 10)?;
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].message, "hello");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_prune_all_tables() -> Result<()> {
+        let conn = create_test_db();
+        let now = chrono::Utc::now().timestamp();
+        let old_ts = now - 60 * 86_400;
+        let old_day = chrono::Utc::now().date_naive() - chrono::Duration::days(60);
+        let today = chrono::Utc::now().date_naive();
+
+        insert_process_deltas(&conn, old_ts, &[("old.exe".into(), 100)])?;
+        insert_process_deltas(&conn, now, &[("new.exe".into(), 200)])?;
+        upsert_process_writes_hourly(&conn, None, old_ts, "etw", &[("old.exe".into(), 100)])?;
+        upsert_process_writes_hourly(&conn, None, now, "etw", &[("new.exe".into(), 200)])?;
+        upsert_folder_writes_daily(&conn, old_day, &[("C:\\old".into(), 100)], 10)?;
+        upsert_folder_writes_daily(&conn, today, &[("C:\\new".into(), 200)], 10)?;
+
+        let old_ack = insert_alert(&conn, old_ts, None, "spike", "warning", "old ack")?;
+        mark_alert_acknowledged(&conn, old_ack)?;
+        insert_alert(&conn, old_ts, None, "temp", "critical", "old unack")?;
+
+        prune(&conn, 30)?;
+
+        let p_count: i64 = conn.query_row("SELECT COUNT(*) FROM process_writes", [], |r| r.get(0))?;
+        let ph_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM process_writes_hourly", [], |r| r.get(0))?;
+        let f_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM folder_writes_daily", [], |r| r.get(0))?;
+        let a_count: i64 = conn.query_row("SELECT COUNT(*) FROM alerts", [], |r| r.get(0))?;
+
+        assert_eq!(p_count, 1);
+        assert_eq!(ph_count, 1);
+        assert_eq!(f_count, 1);
+        // Old acknowledged alert removed; old unacknowledged alert kept
+        assert_eq!(a_count, 1);
 
         Ok(())
     }

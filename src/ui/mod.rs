@@ -1,9 +1,13 @@
+pub mod advisor;
+pub mod alerts;
 pub mod dashboard;
 pub mod diagnostics;
+pub mod health;
 pub mod onboarding;
 pub mod processes;
 pub mod settings;
 pub mod sidebar;
+pub mod widgets;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -18,6 +22,9 @@ pub enum NavTab {
     #[default]
     Dashboard,
     Processes,
+    Health,
+    Advisor,
+    Alerts,
     Settings,
     Diagnostics,
 }
@@ -27,6 +34,9 @@ impl std::fmt::Display for NavTab {
         match self {
             Self::Dashboard => write!(f, "Dashboard"),
             Self::Processes => write!(f, "Processes"),
+            Self::Health => write!(f, "Health"),
+            Self::Advisor => write!(f, "Advisor"),
+            Self::Alerts => write!(f, "Alerts"),
             Self::Settings => write!(f, "Settings"),
             Self::Diagnostics => write!(f, "Diagnostics"),
         }
@@ -61,11 +71,24 @@ pub struct UiSnapshot {
     pub selected_daily_writes: Vec<crate::db::DailyWrites>,
     pub selected_intervals_24h: Vec<crate::db::SnapshotInterval>,
     pub per_drive_snapshots: std::collections::HashMap<String, SmartSnapshot>,
+    pub per_drive_daily_writes: std::collections::HashMap<String, Vec<crate::db::DailyWrites>>,
     pub smart_error: Option<SmartError>,
     pub top_today: Vec<(String, u64)>,
     pub top_7d: Vec<(String, u64)>,
     pub top_30d: Vec<(String, u64)>,
+    pub top_folders_today: Vec<(String, u64)>,
+    pub top_folders_7d: Vec<(String, u64)>,
+    pub top_folders_30d: Vec<(String, u64)>,
+    pub hourly_writes: Vec<crate::db::HourlyWrites>,
+    pub temperature_history: Vec<crate::db::TemperaturePoint>,
+    pub alerts: Vec<crate::db::AlertRecord>,
+    pub unack_warnings: u32,
+    pub unack_critical: u32,
+    pub write_source: crate::etw::WriteSource,
+    pub etw_fallback_reason: Option<String>,
+    pub available_update: Option<crate::update_check::UpdateInfo>,
     pub settings: Settings,
+    pub autostart_status: crate::autostart::AutostartStatus,
     pub resolved_smartctl_path: Option<String>,
     pub smartctl_version: Option<String>,
     pub active_device: Option<String>,
@@ -193,6 +216,32 @@ pub struct SsdWatchApp {
     pub prev_anim_key: Option<(Option<String>, u8)>,
     pub shimmer_active: bool,
     pub last_tray_wear: Option<Option<u8>>,
+    pub last_tray_key: Option<(Option<u8>, u64, u8)>,
+    pub what_if_cut_pct: f64,
+    pub selected_day: Option<chrono::NaiveDate>,
+    pub selected_day_detail: Option<crate::db::DayDetail>,
+    pub temp_range_days: u32,
+    pub include_serial_in_report: bool,
+    pub alerts_severity_filter: Option<String>,
+    pub health_details: Option<crate::smart_health::DeviceHealthDetails>,
+    pub health_details_device: Option<String>,
+    pub health_details_loading: bool,
+    pub selftest_message: Option<String>,
+    pub advisor_findings: Option<Vec<crate::advisor::AdvisorFinding>>,
+    pub temp_spike_threshold_gb: f64,
+    pub temp_spike_cooldown_mins: u32,
+    pub temp_temp_warning_c: i64,
+    pub temp_spare_warning_pct: u8,
+    pub temp_retention_days: u32,
+    pub temp_update_check_enabled: bool,
+    pub temp_webhook_discord_url: String,
+    pub temp_webhook_telegram_token: String,
+    pub temp_webhook_telegram_chat_id: String,
+    pub temp_webhook_spikes: bool,
+    pub temp_webhook_health: bool,
+    pub temp_webhook_daily_summary: bool,
+    pub webhook_test_status: Option<(String, bool)>,
+    pub backup_status_msg: Option<(String, bool)>,
     pub _tray: Option<tray_icon::TrayIcon>,
     pub _show_id: Option<tray_icon::menu::MenuId>,
     pub _quit_id: Option<tray_icon::menu::MenuId>,
@@ -200,7 +249,7 @@ pub struct SsdWatchApp {
 
 impl SsdWatchApp {
     pub fn new(state: AppState) -> Self {
-        let (threshold, _start_with_win, custom_path, verbose_logging, theme_mode) =
+        let (threshold, _start_with_win, custom_path, verbose_logging, theme_mode, s_copy) =
             if let Ok(s) = state.lock() {
                 (
                     s.settings.alert_threshold_gb,
@@ -208,9 +257,11 @@ impl SsdWatchApp {
                     s.settings.custom_smartctl_path.clone().unwrap_or_default(),
                     s.settings.verbose_logging,
                     s.settings.theme_mode,
+                    s.settings.clone(),
                 )
             } else {
-                (100.0, false, String::new(), false, ThemeMode::default())
+                let d = Settings::default();
+                (d.alert_threshold_gb, false, String::new(), false, ThemeMode::default(), d)
             };
 
         // Query actual system state from Windows Task Scheduler rather than solely trusting JSON
@@ -250,6 +301,32 @@ impl SsdWatchApp {
             prev_anim_key: None,
             shimmer_active: false,
             last_tray_wear: None,
+            last_tray_key: None,
+            what_if_cut_pct: 0.0,
+            selected_day: None,
+            selected_day_detail: None,
+            temp_range_days: 7,
+            include_serial_in_report: false,
+            alerts_severity_filter: None,
+            health_details: None,
+            health_details_device: None,
+            health_details_loading: false,
+            selftest_message: None,
+            advisor_findings: None,
+            temp_spike_threshold_gb: s_copy.spike_alert_threshold_gb,
+            temp_spike_cooldown_mins: s_copy.spike_alert_cooldown_mins,
+            temp_temp_warning_c: s_copy.temp_warning_c,
+            temp_spare_warning_pct: s_copy.spare_warning_pct,
+            temp_retention_days: s_copy.retention_days,
+            temp_update_check_enabled: s_copy.update_check_enabled,
+            temp_webhook_discord_url: s_copy.webhook_discord_url.unwrap_or_default(),
+            temp_webhook_telegram_token: s_copy.webhook_telegram_token.unwrap_or_default(),
+            temp_webhook_telegram_chat_id: s_copy.webhook_telegram_chat_id.unwrap_or_default(),
+            temp_webhook_spikes: s_copy.webhook_spikes,
+            temp_webhook_health: s_copy.webhook_health,
+            temp_webhook_daily_summary: s_copy.webhook_daily_summary,
+            webhook_test_status: None,
+            backup_status_msg: None,
             _tray: None,
             _show_id: None,
             _quit_id: None,
@@ -336,11 +413,24 @@ impl SsdWatchApp {
             selected_daily_writes: s.get_selected_daily_writes().to_vec(),
             selected_intervals_24h: s.get_selected_intervals_24h().to_vec(),
             per_drive_snapshots: s.per_drive_snapshots.clone(),
+            per_drive_daily_writes: s.per_drive_daily_writes.clone(),
             smart_error: s.smart_error.clone(),
             top_today: s.top_processes_today.clone(),
             top_7d: s.top_processes_7d.clone(),
             top_30d: s.top_processes_30d.clone(),
+            top_folders_today: s.top_folders_today.clone(),
+            top_folders_7d: s.top_folders_7d.clone(),
+            top_folders_30d: s.top_folders_30d.clone(),
+            hourly_writes: s.hourly_writes.clone(),
+            temperature_history: s.temperature_history.clone(),
+            alerts: s.alerts.clone(),
+            unack_warnings: s.unack_warnings,
+            unack_critical: s.unack_critical,
+            write_source: s.write_source,
+            etw_fallback_reason: s.etw_fallback_reason.clone(),
+            available_update: s.available_update.clone(),
             settings: s.settings.clone(),
+            autostart_status: s.autostart_status.clone(),
             resolved_smartctl_path: s.resolved_smartctl_path.clone(),
             smartctl_version: s.smartctl_version.clone(),
             active_device: s.active_device.clone(),
@@ -400,21 +490,73 @@ impl eframe::App for SsdWatchApp {
             .values()
             .map(|s| s.percent_used)
             .max();
-        if self.last_tray_wear != Some(max_wear) {
+        let today = chrono::Local::now().date_naive();
+        let today_bytes: u64 = snap
+            .selected_daily_writes
+            .iter()
+            .find(|dw| dw.date == today)
+            .map(|dw| dw.total_bytes())
+            .unwrap_or(0);
+        let alert_level: u8 = if snap.unack_critical > 0 {
+            2
+        } else if snap.unack_warnings > 0 {
+            1
+        } else {
+            0
+        };
+        let tray_key = (max_wear, today_bytes / 100_000_000, alert_level);
+        if self.last_tray_key != Some(tray_key) {
+            self.last_tray_key = Some(tray_key);
             self.last_tray_wear = Some(max_wear);
-            if let Some(ref tray) = self._tray
-                && let Ok(icon) = crate::app_core::build_tray_icon(max_wear)
-            {
-                let _ = tray.set_icon(Some(icon));
+            if let Some(ref tray) = self._tray {
+                if let Ok(icon) = crate::app_core::build_tray_icon_with_alert(max_wear, alert_level) {
+                    let _ = tray.set_icon(Some(icon));
+                }
+                let tooltip = crate::app_core::format_tray_tooltip(max_wear, today_bytes);
+                let _ = tray.set_tooltip(Some(tooltip));
             }
         }
 
         let theme = theme::apply_theme(ui.ctx(), snap.settings.theme_mode);
 
-        let sidebar_width = if self.sidebar_collapsed { 56.0 } else { 240.0 };
-        egui::Panel::left("estus_sidebar")
-            .exact_size(sidebar_width)
-            .resizable(false)
+        // Keyboard navigation: Up/Down switches drives when no text input is focused
+        if !ui.ctx().egui_wants_keyboard_input() && !snap.detected_drives.is_empty() {
+            let up = ui.ctx().input(|i| i.key_pressed(egui::Key::ArrowUp));
+            let down = ui.ctx().input(|i| i.key_pressed(egui::Key::ArrowDown));
+            if up || down {
+                let mut entries: Vec<Option<String>> = Vec::with_capacity(snap.detected_drives.len() + 1);
+                entries.push(None);
+                for d in &snap.detected_drives {
+                    entries.push(Some(d.id.clone()));
+                }
+                let cur_idx = entries
+                    .iter()
+                    .position(|id| *id == snap.selected_drive_id)
+                    .unwrap_or(0);
+                let next_idx = if up {
+                    if cur_idx == 0 { entries.len() - 1 } else { cur_idx - 1 }
+                } else {
+                    (cur_idx + 1) % entries.len()
+                };
+                if let Ok(mut s) = self.state.lock() {
+                    s.selected_drive_id = entries[next_idx].clone();
+                    s.mark_data_changed();
+                }
+            }
+        }
+
+        let sidebar_panel = if self.sidebar_collapsed {
+            egui::Panel::left("estus_sidebar")
+                .exact_size(56.0)
+                .resizable(false)
+        } else {
+            egui::Panel::left("estus_sidebar")
+                .default_size(240.0)
+                .min_size(200.0)
+                .max_size(320.0)
+                .resizable(true)
+        };
+        sidebar_panel
             .frame(
                 egui::Frame::new()
                     .fill(theme.bg_sidebar)
@@ -436,6 +578,9 @@ impl eframe::App for SsdWatchApp {
                 match self.active_tab {
                     NavTab::Dashboard => dashboard::render(ui, &theme, self, &snap),
                     NavTab::Processes => processes::render(ui, &theme, self, &snap),
+                    NavTab::Health => health::render(ui, &theme, self, &snap),
+                    NavTab::Advisor => advisor::render(ui, &theme, self, &snap),
+                    NavTab::Alerts => alerts::render(ui, &theme, self, &snap),
                     NavTab::Settings => settings::render(ui, &theme, self, &snap),
                     NavTab::Diagnostics => diagnostics::render(ui, &theme, self, &snap),
                 }
@@ -544,6 +689,7 @@ mod tests {
             drives: std::collections::HashMap::new(),
             verbose_logging: true,
             theme_mode: ThemeMode::Light,
+            ..Default::default()
         };
         let state = new_app_state(settings);
         let app = SsdWatchApp::new(state);
@@ -570,6 +716,7 @@ mod tests {
             drives: std::collections::HashMap::new(),
             verbose_logging: false,
             theme_mode: ThemeMode::Dark,
+            ..Default::default()
         };
         let state = new_app_state(settings);
         let app = SsdWatchApp::new(state);
@@ -593,6 +740,7 @@ mod tests {
             drives: std::collections::HashMap::new(),
             verbose_logging: false,
             theme_mode: ThemeMode::System,
+            ..Default::default()
         };
         let state = new_app_state(settings);
         let mut app = SsdWatchApp::new(state);
