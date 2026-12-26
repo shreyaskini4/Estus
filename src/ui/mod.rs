@@ -72,6 +72,23 @@ pub struct UiSnapshot {
     pub selected_intervals_24h: Vec<crate::db::SnapshotInterval>,
     pub per_drive_snapshots: std::collections::HashMap<String, SmartSnapshot>,
     pub per_drive_daily_writes: std::collections::HashMap<String, Vec<crate::db::DailyWrites>>,
+    pub per_drive_processes_today: std::collections::HashMap<String, Vec<(String, u64)>>,
+    pub per_drive_processes_7d: std::collections::HashMap<String, Vec<(String, u64)>>,
+    pub per_drive_processes_30d: std::collections::HashMap<String, Vec<(String, u64)>>,
+    pub per_drive_folders_today: std::collections::HashMap<String, Vec<(String, u64)>>,
+    pub per_drive_folders_7d: std::collections::HashMap<String, Vec<(String, u64)>>,
+    pub per_drive_folders_30d: std::collections::HashMap<String, Vec<(String, u64)>>,
+    pub all_processes_today: Vec<(Option<String>, String, u64)>,
+    pub all_processes_7d: Vec<(Option<String>, String, u64)>,
+    pub all_processes_30d: Vec<(Option<String>, String, u64)>,
+    pub all_folders_today: Vec<(Option<String>, String, u64)>,
+    pub all_folders_7d: Vec<(Option<String>, String, u64)>,
+    pub all_folders_30d: Vec<(Option<String>, String, u64)>,
+    pub per_drive_coverage: std::collections::HashMap<String, f64>,
+    pub per_drive_unattributed_bytes: std::collections::HashMap<String, u64>,
+    pub per_drive_hourly_writes: std::collections::HashMap<String, Vec<crate::db::HourlyWrites>>,
+    pub per_drive_temperature_history:
+        std::collections::HashMap<String, Vec<crate::db::TemperaturePoint>>,
     pub smart_error: Option<SmartError>,
     pub top_today: Vec<(String, u64)>,
     pub top_7d: Vec<(String, u64)>,
@@ -162,6 +179,25 @@ pub fn format_projected_lifespan(projected: Option<u64>) -> String {
     }
 }
 
+/// Returns a display name for an optional `drive_id`, using `UNKNOWN_DRIVE_LABEL` for legacy `None` rows.
+pub fn drive_display_name(drives: &[DriveInfo], drive_id: Option<&str>) -> String {
+    match drive_id {
+        None => crate::db::UNKNOWN_DRIVE_LABEL.to_string(),
+        Some(id) if id.trim().is_empty() => crate::db::UNKNOWN_DRIVE_LABEL.to_string(),
+        Some(id) => drives
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| {
+                d.nickname
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&d.model)
+                    .to_string()
+            })
+            .unwrap_or_else(|| id.to_string()),
+    }
+}
+
 /// Formats wear percentage option into a string (e.g. "3%" or "N/A").
 pub fn format_percentage(pct: Option<u8>) -> String {
     match pct {
@@ -242,6 +278,13 @@ pub struct SsdWatchApp {
     pub temp_webhook_daily_summary: bool,
     pub webhook_test_status: Option<(String, bool)>,
     pub backup_status_msg: Option<(String, bool)>,
+    pub accuracy_target_drive_id: Option<String>,
+    pub accuracy_size_gb: f64,
+    pub accuracy_confirm_open: bool,
+    pub accuracy_running: bool,
+    pub accuracy_result: Option<Result<crate::accuracy_check::AccuracyCheckResult, String>>,
+    pub accuracy_rx:
+        Option<std::sync::mpsc::Receiver<Result<crate::accuracy_check::AccuracyCheckResult, String>>>,
     pub _tray: Option<tray_icon::TrayIcon>,
     pub _show_id: Option<tray_icon::menu::MenuId>,
     pub _quit_id: Option<tray_icon::menu::MenuId>,
@@ -329,6 +372,12 @@ impl SsdWatchApp {
             temp_webhook_daily_summary: s_copy.webhook_daily_summary,
             webhook_test_status: None,
             backup_status_msg: None,
+            accuracy_target_drive_id: None,
+            accuracy_size_gb: crate::accuracy_check::DEFAULT_TEST_SIZE_GB,
+            accuracy_confirm_open: false,
+            accuracy_running: false,
+            accuracy_result: None,
+            accuracy_rx: None,
             _tray: None,
             _show_id: None,
             _quit_id: None,
@@ -408,15 +457,48 @@ impl SsdWatchApp {
         let mut s = self.state.lock().ok()?;
         s.data_changed = false;
         let selected_drive = s.get_selected_drive().cloned();
+        let selected_id = s.selected_drive_id.clone();
+        let hourly_writes = match selected_id.as_deref() {
+            Some(id) => s
+                .per_drive_hourly_writes
+                .get(id)
+                .cloned()
+                .unwrap_or_default(),
+            None => s.hourly_writes.clone(),
+        };
+        let temperature_history = match selected_id.as_deref() {
+            Some(id) => s
+                .per_drive_temperature_history
+                .get(id)
+                .cloned()
+                .unwrap_or_default(),
+            None => s.temperature_history.clone(),
+        };
         Some(UiSnapshot {
             detected_drives: s.detected_drives.clone(),
-            selected_drive_id: s.selected_drive_id.clone(),
+            selected_drive_id: selected_id,
             selected_drive,
             selected_snapshot: s.get_selected_snapshot().cloned(),
             selected_daily_writes: s.get_selected_daily_writes().to_vec(),
             selected_intervals_24h: s.get_selected_intervals_24h().to_vec(),
             per_drive_snapshots: s.per_drive_snapshots.clone(),
             per_drive_daily_writes: s.per_drive_daily_writes.clone(),
+            per_drive_processes_today: s.per_drive_processes_today.clone(),
+            per_drive_processes_7d: s.per_drive_processes_7d.clone(),
+            per_drive_processes_30d: s.per_drive_processes_30d.clone(),
+            per_drive_folders_today: s.per_drive_folders_today.clone(),
+            per_drive_folders_7d: s.per_drive_folders_7d.clone(),
+            per_drive_folders_30d: s.per_drive_folders_30d.clone(),
+            all_processes_today: s.all_processes_today.clone(),
+            all_processes_7d: s.all_processes_7d.clone(),
+            all_processes_30d: s.all_processes_30d.clone(),
+            all_folders_today: s.all_folders_today.clone(),
+            all_folders_7d: s.all_folders_7d.clone(),
+            all_folders_30d: s.all_folders_30d.clone(),
+            per_drive_coverage: s.per_drive_coverage.clone(),
+            per_drive_unattributed_bytes: s.per_drive_unattributed_bytes.clone(),
+            per_drive_hourly_writes: s.per_drive_hourly_writes.clone(),
+            per_drive_temperature_history: s.per_drive_temperature_history.clone(),
             smart_error: s.smart_error.clone(),
             top_today: s.top_processes_today.clone(),
             top_7d: s.top_processes_7d.clone(),
@@ -424,8 +506,8 @@ impl SsdWatchApp {
             top_folders_today: s.top_folders_today.clone(),
             top_folders_7d: s.top_folders_7d.clone(),
             top_folders_30d: s.top_folders_30d.clone(),
-            hourly_writes: s.hourly_writes.clone(),
-            temperature_history: s.temperature_history.clone(),
+            hourly_writes,
+            temperature_history,
             alerts: s.alerts.clone(),
             unack_warnings: s.unack_warnings,
             unack_critical: s.unack_critical,
@@ -454,6 +536,16 @@ impl eframe::App for SsdWatchApp {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
             }
+        }
+
+        // Check background accuracy-check completion without blocking the UI thread
+        if let Some(rx) = &self.accuracy_rx
+            && let Ok(result) = rx.try_recv()
+        {
+            self.accuracy_result = Some(result);
+            self.accuracy_running = false;
+            self.accuracy_rx = None;
+            ui.ctx().request_repaint();
         }
 
         // Check if an exit was requested
@@ -605,6 +697,9 @@ impl eframe::App for SsdWatchApp {
             .is_some_and(|start| start.elapsed().as_secs_f32() < 0.45);
         if gauge_animating || self.shimmer_active {
             ui.ctx().request_repaint();
+        } else if self.accuracy_running {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
 }
