@@ -8,6 +8,9 @@ use crate::smart::{DriveInfo, SmartSnapshot};
 /// Maximum elapsed seconds between consecutive snapshots before attributing writes to offline/gap.
 pub const GAP_THRESHOLD_SECS: i64 = 900;
 
+/// Display label for historical rows written before per-drive attribution was tracked (`drive_id IS NULL`).
+pub const UNKNOWN_DRIVE_LABEL: &str = "Unknown drive (before per-drive tracking)";
+
 /// Converts a UTC epoch timestamp into a calendar date in the given `TimeZone`
 /// (e.g., `chrono::Local` at runtime or a fixed offset like `UTC+05:30` in tests)
 /// without panicking.
@@ -267,10 +270,10 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
              ON process_writes_hourly(hour_ts);
 
          CREATE TABLE IF NOT EXISTS folder_writes_daily (
+             drive_id TEXT,
              day TEXT NOT NULL,
              folder_path TEXT NOT NULL,
-             bytes INTEGER NOT NULL,
-             PRIMARY KEY (day, folder_path)
+             bytes INTEGER NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_fwd_day ON folder_writes_daily(day);
 
@@ -301,6 +304,40 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         conn.execute("PRAGMA user_version = 4", [])?;
         crate::logger::log_info(
             "Database migrated to version 4: daily write totals and chart values are recomputed on demand from raw ssd_snapshots UTC epoch timestamps in local time (with proportional midnight splitting); process_writes_hourly stores UTC hour epochs and is bucketed in local time at query time; folder_writes_daily has no raw hourly source table so existing rows are preserved as-is",
+        );
+    }
+
+    // Migration to version 5: Add drive_id column to folder_writes_daily and enforce per-drive unique index.
+    let mut stmt_fwd = conn.prepare("PRAGMA table_info(folder_writes_daily)")?;
+    let fwd_cols: Vec<String> = stmt_fwd
+        .query_map([], |row| row.get(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !fwd_cols.iter().any(|c| c == "drive_id") {
+        conn.execute_batch(
+            "CREATE TABLE folder_writes_daily_new (
+                 drive_id TEXT,
+                 day TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 bytes INTEGER NOT NULL
+             );
+             INSERT INTO folder_writes_daily_new (drive_id, day, folder_path, bytes)
+             SELECT NULL, day, folder_path, bytes FROM folder_writes_daily;
+             DROP TABLE folder_writes_daily;
+             ALTER TABLE folder_writes_daily_new RENAME TO folder_writes_daily;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_fwd_unique
+             ON folder_writes_daily(COALESCE(drive_id, ''), day, folder_path);
+         CREATE INDEX IF NOT EXISTS idx_fwd_day ON folder_writes_daily(day);
+         CREATE INDEX IF NOT EXISTS idx_fwd_drive_day ON folder_writes_daily(drive_id, day);",
+    )?;
+
+    if user_version < 5 {
+        conn.execute("PRAGMA user_version = 5", [])?;
+        crate::logger::log_info(
+            "Database migrated to version 5: added nullable drive_id column and per-drive indexes to folder_writes_daily while preserving legacy rows with drive_id = NULL",
         );
     }
 
@@ -645,6 +682,38 @@ pub fn daily_writes(
     Ok(res)
 }
 
+/// Computes daily SMART write totals over the last `days` days for each drive separately,
+/// keyed by `drive_id`. Drives with no daily write entries in the requested window are omitted.
+pub fn daily_writes_per_drive(
+    conn: &Connection,
+    days: u32,
+) -> Result<std::collections::BTreeMap<String, Vec<DailyWrites>>> {
+    let mut per_drive = std::collections::BTreeMap::new();
+    if days == 0 {
+        return Ok(per_drive);
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT drive_id
+         FROM ssd_snapshots
+         WHERE drive_id IS NOT NULL AND drive_id != ''
+         ORDER BY drive_id ASC",
+    )?;
+    let drive_ids: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    for id in drive_ids {
+        let writes = daily_writes(conn, Some(&id), days)?;
+        if !writes.is_empty() {
+            per_drive.insert(id, writes);
+        }
+    }
+
+    Ok(per_drive)
+}
+
 /// Retrieves the top processes by total bytes written since `since_ts`, ordered descending.
 pub fn top_processes(conn: &Connection, since_ts: i64, limit: u32) -> Result<Vec<(String, u64)>> {
     let mut stmt = conn.prepare(
@@ -803,9 +872,11 @@ pub fn upsert_process_writes_hourly(
     Ok(())
 }
 
-/// Batch-upserts daily folder write totals and caps retained folders for `day` to the top `max_folders_per_day`.
-pub fn upsert_folder_writes_daily(
+/// Batch-upserts daily folder write totals for an optional `drive_id` and caps retained folders
+/// per `(drive_id, day)` to the top `max_folders_per_day`.
+pub fn upsert_folder_writes_daily_for_drive(
     conn: &Connection,
+    drive_id: Option<&str>,
     day: NaiveDate,
     entries: &[(String, u64)],
     max_folders_per_day: usize,
@@ -817,30 +888,43 @@ pub fn upsert_folder_writes_daily(
     let tx = conn.unchecked_transaction()?;
     {
         let mut stmt = tx.prepare_cached(
-            "INSERT INTO folder_writes_daily (day, folder_path, bytes)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(day, folder_path)
+            "INSERT INTO folder_writes_daily (drive_id, day, folder_path, bytes)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(COALESCE(drive_id, ''), day, folder_path)
              DO UPDATE SET bytes = bytes + excluded.bytes",
         )?;
         for (folder, bytes) in entries {
-            stmt.execute(params![day_str, folder, *bytes as i64])?;
+            stmt.execute(params![drive_id, day_str, folder, *bytes as i64])?;
         }
     }
     if max_folders_per_day > 0 {
         tx.execute(
             "DELETE FROM folder_writes_daily
-             WHERE day = ?1
+             WHERE drive_id IS ?1
+               AND day = ?2
                AND folder_path NOT IN (
                    SELECT folder_path FROM folder_writes_daily
-                   WHERE day = ?1
+                   WHERE drive_id IS ?1
+                     AND day = ?2
                    ORDER BY bytes DESC, folder_path ASC
-                   LIMIT ?2
+                   LIMIT ?3
                )",
-            params![day_str, max_folders_per_day as i64],
+            params![drive_id, day_str, max_folders_per_day as i64],
         )?;
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Batch-upserts daily folder write totals with `drive_id = None` (legacy compatibility helper)
+/// and caps retained folders for `day` to the top `max_folders_per_day`.
+pub fn upsert_folder_writes_daily(
+    conn: &Connection,
+    day: NaiveDate,
+    entries: &[(String, u64)],
+    max_folders_per_day: usize,
+) -> Result<()> {
+    upsert_folder_writes_daily_for_drive(conn, None, day, entries, max_folders_per_day)
 }
 
 /// Aggregates hourly process write totals over the last `days` days, ordered ascending by `hour_ts`.
@@ -985,20 +1069,38 @@ pub fn day_detail(
         }
     }
 
-    // Top folders for this day
-    let mut stmt_f = conn.prepare(
-        "SELECT folder_path, bytes
-         FROM folder_writes_daily
-         WHERE day = ?1
-         ORDER BY bytes DESC, folder_path ASC
-         LIMIT 20",
-    )?;
+    // Top folders for this day (filtered by drive_id when specified)
     let mut top_folders = Vec::new();
-    let f_rows = stmt_f.query_map(params![day_str], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
-    })?;
-    for row in f_rows {
-        top_folders.push(row?);
+    if let Some(id) = drive_id {
+        let mut stmt_f = conn.prepare(
+            "SELECT folder_path, SUM(bytes) AS total
+             FROM folder_writes_daily
+             WHERE drive_id = ?1 AND day = ?2
+             GROUP BY folder_path
+             ORDER BY total DESC, folder_path ASC
+             LIMIT 20",
+        )?;
+        let f_rows = stmt_f.query_map(params![id, day_str], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+        })?;
+        for row in f_rows {
+            top_folders.push(row?);
+        }
+    } else {
+        let mut stmt_f = conn.prepare(
+            "SELECT folder_path, SUM(bytes) AS total
+             FROM folder_writes_daily
+             WHERE day = ?1
+             GROUP BY folder_path
+             ORDER BY total DESC, folder_path ASC
+             LIMIT 20",
+        )?;
+        let f_rows = stmt_f.query_map(params![day_str], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+        })?;
+        for row in f_rows {
+            top_folders.push(row?);
+        }
     }
 
     Ok(DayDetail {
@@ -1054,6 +1156,102 @@ pub fn temperature_history(
         }
     }
     Ok(result)
+}
+
+/// Returns top processes from `process_writes_hourly` since `since_ts`, paired with their `drive_id`,
+/// ordered descending by total bytes written.
+///
+/// When `drive_id` is `Some(id)`, matches strictly `drive_id = id` (never mixing other drives or NULL rows).
+/// When `drive_id` is `None`, rows remain grouped by `(drive_id, process_name)`.
+/// When `source` is `Some(src)`, filters strictly by that source.
+pub fn top_processes_for_drive(
+    conn: &Connection,
+    drive_id: Option<&str>,
+    since_ts: i64,
+    source: Option<&str>,
+    limit: u32,
+) -> Result<Vec<(Option<String>, String, u64)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT drive_id, process_name, SUM(bytes) AS total
+         FROM process_writes_hourly
+         WHERE hour_ts >= ?1
+           AND (?2 IS NULL OR drive_id = ?2)
+           AND (?3 IS NULL OR source = ?3)
+         GROUP BY drive_id, process_name
+         ORDER BY total DESC, process_name ASC, COALESCE(drive_id, '') ASC
+         LIMIT ?4",
+    )?;
+    let rows = stmt.query_map(params![since_ts, drive_id, source, limit], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?.max(0) as u64,
+        ))
+    })?;
+    let mut result = Vec::new();
+    for row in rows {
+        result.push(row?);
+    }
+    Ok(result)
+}
+
+/// Returns top folders by cumulative bytes written since `since_day` (inclusive), paired with `drive_id`,
+/// ordered descending by total bytes written.
+///
+/// When `drive_id` is `Some(id)`, matches strictly `drive_id = id` (never mixing other drives or NULL rows).
+/// When `drive_id` is `None`, rows remain grouped by `(drive_id, folder_path)`.
+pub fn top_folders_for_drive(
+    conn: &Connection,
+    drive_id: Option<&str>,
+    since_day: NaiveDate,
+    limit: u32,
+) -> Result<Vec<(Option<String>, String, u64)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let since_str = since_day.format("%Y-%m-%d").to_string();
+    let mut stmt = conn.prepare(
+        "SELECT drive_id, folder_path, SUM(bytes) AS total
+         FROM folder_writes_daily
+         WHERE day >= ?1
+           AND (?2 IS NULL OR drive_id = ?2)
+         GROUP BY drive_id, folder_path
+         ORDER BY total DESC, folder_path ASC, COALESCE(drive_id, '') ASC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![since_str, drive_id, limit], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?.max(0) as u64,
+        ))
+    })?;
+    let mut result = Vec::new();
+    for row in rows {
+        result.push(row?);
+    }
+    Ok(result)
+}
+
+/// Sums `process_writes_hourly.bytes` for the specified `drive_id` and `source`
+/// for hours with `hour_ts >= since_ts`.
+pub fn measured_bytes_since(
+    conn: &Connection,
+    drive_id: &str,
+    since_ts: i64,
+    source: &str,
+) -> Result<u64> {
+    let total: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(bytes), 0)
+         FROM process_writes_hourly
+         WHERE drive_id = ?1 AND hour_ts >= ?2 AND source = ?3",
+        params![drive_id, since_ts, source],
+        |row| row.get(0),
+    )?;
+    Ok(total.max(0) as u64)
 }
 
 /// Returns top folders by cumulative bytes written since `since_day` (inclusive).
@@ -2151,7 +2349,7 @@ mod tests {
 
         // Verify version bumped to latest
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
 
         // Verify legacy process writes were purged
         let count_procs_after: i64 = conn.query_row("SELECT COUNT(*) FROM process_writes", [], |r| r.get(0))?;
@@ -2533,7 +2731,7 @@ mod tests {
         init_schema(&conn)?;
 
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
 
         // Existing snapshot preserved with NULL/None for new health fields
         let snap = latest_snapshot(&conn, "drive1")?.expect("preserved snapshot");
@@ -2667,8 +2865,9 @@ mod tests {
             "etw",
             &[("rustc.exe".into(), 8_000_000), ("git.exe".into(), 1_000_000)],
         )?;
-        upsert_folder_writes_daily(
+        upsert_folder_writes_daily_for_drive(
             &conn,
+            Some("drive1"),
             today_local,
             &[("D:\\target".into(), 8_000_000)],
             50,
@@ -2985,7 +3184,7 @@ mod tests {
         init_schema(&conn)?;
 
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
 
         // Existing rows across all tables are preserved
         let snap_count: i64 =
@@ -3014,6 +3213,300 @@ mod tests {
         assert_eq!(today_dw.active_bytes, expected_today_bytes);
         assert_eq!(today_dw.gap_bytes, 0);
         assert_eq!(today_dw.total_bytes(), expected_today_bytes);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_migration_v4_to_v5_adds_folder_drive_id_and_preserves_null() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        let today = chrono::Local::now().date_naive();
+        let today_str = today.format("%Y-%m-%d").to_string();
+        let hour_ts = (chrono::Utc::now().timestamp() / 3600) * 3600;
+
+        conn.execute_batch(&format!(
+            "PRAGMA user_version = 4;
+             CREATE TABLE drives (
+                 id TEXT PRIMARY KEY,
+                 serial TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 capacity_bytes INTEGER NOT NULL,
+                 nickname TEXT,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 protocol TEXT DEFAULT '',
+                 device_path TEXT DEFAULT ''
+             );
+             CREATE TABLE ssd_snapshots (
+                 ts INTEGER NOT NULL,
+                 drive_id TEXT,
+                 data_units_written INTEGER NOT NULL,
+                 data_units_read INTEGER NOT NULL,
+                 percent_used INTEGER NOT NULL,
+                 available_spare INTEGER NOT NULL,
+                 power_on_hours INTEGER NOT NULL,
+                 power_cycles INTEGER NOT NULL,
+                 temperature_c INTEGER,
+                 warning_temp_time INTEGER,
+                 critical_temp_time INTEGER,
+                 media_errors INTEGER,
+                 unsafe_shutdowns INTEGER,
+                 critical_warning INTEGER,
+                 error_log_entries INTEGER
+             );
+             CREATE TABLE process_writes (
+                 ts INTEGER NOT NULL,
+                 process_name TEXT NOT NULL,
+                 bytes_delta INTEGER NOT NULL
+             );
+             CREATE TABLE process_writes_hourly (
+                 drive_id TEXT,
+                 hour_ts INTEGER NOT NULL,
+                 process_name TEXT NOT NULL,
+                 bytes INTEGER NOT NULL,
+                 source TEXT NOT NULL
+             );
+             CREATE UNIQUE INDEX idx_pwh_unique
+                 ON process_writes_hourly(COALESCE(drive_id, ''), hour_ts, process_name, source);
+             CREATE TABLE folder_writes_daily (
+                 day TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 bytes INTEGER NOT NULL,
+                 PRIMARY KEY (day, folder_path)
+             );
+             INSERT INTO process_writes_hourly (drive_id, hour_ts, process_name, bytes, source)
+             VALUES (NULL, {hour_ts}, 'legacy_proc.exe', 11111, 'etw');
+             INSERT INTO folder_writes_daily (day, folder_path, bytes)
+             VALUES ('{today_str}', 'C:\\Legacy', 22222);"
+        ))?;
+
+        init_schema(&conn)?;
+
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, 5);
+
+        // Legacy folder row preserved with drive_id = NULL
+        let (fwd_drive, fwd_bytes): (Option<String>, i64) = conn.query_row(
+            "SELECT drive_id, bytes FROM folder_writes_daily WHERE day = ?1 AND folder_path = 'C:\\Legacy'",
+            params![today_str],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(fwd_drive, None);
+        assert_eq!(fwd_bytes, 22222);
+
+        // Legacy process row preserved with drive_id = NULL
+        let (pwh_drive, pwh_bytes): (Option<String>, i64) = conn.query_row(
+            "SELECT drive_id, bytes FROM process_writes_hourly WHERE process_name = 'legacy_proc.exe'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(pwh_drive, None);
+        assert_eq!(pwh_bytes, 11111);
+
+        // Same folder path can now coexist for drive A and NULL
+        upsert_folder_writes_daily_for_drive(
+            &conn,
+            Some("drive_a"),
+            today,
+            &[("C:\\Legacy".into(), 33333)],
+            10,
+        )?;
+        let rows = top_folders_for_drive(&conn, None, today, 10)?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], (Some("drive_a".to_string()), "C:\\Legacy".to_string(), 33333));
+        assert_eq!(rows[1], (None, "C:\\Legacy".to_string(), 22222));
+
+        // Re-running init_schema is idempotent and preserves all rows
+        init_schema(&conn)?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM folder_writes_daily", [], |r| r.get(0))?;
+        assert_eq!(count, 2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_per_drive_queries_isolate_drives() -> Result<()> {
+        let conn = create_test_db();
+        let today = chrono::Local::now().date_naive();
+        let (day_start, _) = local_day_bounds_ts(today, &chrono::Local);
+        let hour_ts = ((day_start + 10 * 3600) / 3600) * 3600;
+        let t_base = day_start + 3600;
+
+        // SMART snapshots for drive_a and drive_b
+        insert_snapshot(
+            &conn,
+            "drive_a",
+            &SmartSnapshot {
+                ts: t_base,
+                data_units_written: 100,
+                ..Default::default()
+            },
+        )?;
+        insert_snapshot(
+            &conn,
+            "drive_a",
+            &SmartSnapshot {
+                ts: t_base + 300,
+                data_units_written: 120, // +20 units
+                ..Default::default()
+            },
+        )?;
+        insert_snapshot(
+            &conn,
+            "drive_b",
+            &SmartSnapshot {
+                ts: t_base,
+                data_units_written: 500,
+                ..Default::default()
+            },
+        )?;
+        insert_snapshot(
+            &conn,
+            "drive_b",
+            &SmartSnapshot {
+                ts: t_base + 300,
+                data_units_written: 550, // +50 units
+                ..Default::default()
+            },
+        )?;
+
+        // Process writes across drive_a, drive_b, and legacy NULL
+        upsert_process_writes_hourly(
+            &conn,
+            Some("drive_a"),
+            hour_ts,
+            "etw",
+            &[("proc_shared.exe".into(), 1000), ("proc_a.exe".into(), 500)],
+        )?;
+        upsert_process_writes_hourly(
+            &conn,
+            Some("drive_a"),
+            hour_ts,
+            "delta",
+            &[("proc_a.exe".into(), 700)],
+        )?;
+        upsert_process_writes_hourly(
+            &conn,
+            Some("drive_b"),
+            hour_ts,
+            "etw",
+            &[("proc_shared.exe".into(), 4000), ("proc_b.exe".into(), 2000)],
+        )?;
+        upsert_process_writes_hourly(
+            &conn,
+            None,
+            hour_ts,
+            "etw",
+            &[("proc_legacy.exe".into(), 9000)],
+        )?;
+
+        // Folder writes across drive_a, drive_b, and legacy NULL with per-drive capping
+        upsert_folder_writes_daily_for_drive(
+            &conn,
+            Some("drive_a"),
+            today,
+            &[("C:\\shared".into(), 1000), ("C:\\only_a".into(), 500), ("C:\\drop_a".into(), 10)],
+            2,
+        )?;
+        upsert_folder_writes_daily_for_drive(
+            &conn,
+            Some("drive_b"),
+            today,
+            &[("D:\\only_b".into(), 5000), ("C:\\shared".into(), 3000), ("D:\\drop_b".into(), 20)],
+            2,
+        )?;
+        upsert_folder_writes_daily(
+            &conn,
+            today,
+            &[("C:\\legacy".into(), 8000)],
+            2,
+        )?;
+
+        // 1. daily_writes_per_drive keeps drive_a and drive_b strictly separate
+        let per_drive = daily_writes_per_drive(&conn, 7)?;
+        assert_eq!(per_drive.len(), 2);
+        assert_eq!(per_drive["drive_a"][0].total_bytes(), 20 * 512_000);
+        assert_eq!(per_drive["drive_b"][0].total_bytes(), 50 * 512_000);
+
+        // 2. top_processes_for_drive isolates drive_a, drive_b, and source
+        let procs_a_etw = top_processes_for_drive(&conn, Some("drive_a"), hour_ts, Some("etw"), 10)?;
+        assert_eq!(
+            procs_a_etw,
+            vec![
+                (Some("drive_a".to_string()), "proc_shared.exe".to_string(), 1000),
+                (Some("drive_a".to_string()), "proc_a.exe".to_string(), 500),
+            ]
+        );
+        let procs_a_all_src = top_processes_for_drive(&conn, Some("drive_a"), hour_ts, None, 10)?;
+        assert_eq!(
+            procs_a_all_src,
+            vec![
+                (Some("drive_a".to_string()), "proc_a.exe".to_string(), 1200),
+                (Some("drive_a".to_string()), "proc_shared.exe".to_string(), 1000),
+            ]
+        );
+        let procs_b = top_processes_for_drive(&conn, Some("drive_b"), hour_ts, Some("etw"), 10)?;
+        assert_eq!(
+            procs_b,
+            vec![
+                (Some("drive_b".to_string()), "proc_shared.exe".to_string(), 4000),
+                (Some("drive_b".to_string()), "proc_b.exe".to_string(), 2000),
+            ]
+        );
+        let procs_all = top_processes_for_drive(&conn, None, hour_ts, Some("etw"), 10)?;
+        assert_eq!(procs_all[0], (None, "proc_legacy.exe".to_string(), 9000));
+        assert_eq!(procs_all.len(), 5);
+
+        // 3. top_folders_for_drive isolates drive_a, drive_b, and NULL; capping is per-drive
+        let folders_a = top_folders_for_drive(&conn, Some("drive_a"), today, 10)?;
+        assert_eq!(
+            folders_a,
+            vec![
+                (Some("drive_a".to_string()), "C:\\shared".to_string(), 1000),
+                (Some("drive_a".to_string()), "C:\\only_a".to_string(), 500),
+            ]
+        );
+        let folders_b = top_folders_for_drive(&conn, Some("drive_b"), today, 10)?;
+        assert_eq!(
+            folders_b,
+            vec![
+                (Some("drive_b".to_string()), "D:\\only_b".to_string(), 5000),
+                (Some("drive_b".to_string()), "C:\\shared".to_string(), 3000),
+            ]
+        );
+        let folders_all = top_folders_for_drive(&conn, None, today, 10)?;
+        assert_eq!(folders_all.len(), 5);
+        assert_eq!(folders_all[0], (None, "C:\\legacy".to_string(), 8000));
+
+        // 4. measured_bytes_since isolates drive_id and source
+        assert_eq!(measured_bytes_since(&conn, "drive_a", hour_ts, "etw")?, 1500);
+        assert_eq!(measured_bytes_since(&conn, "drive_a", hour_ts, "delta")?, 700);
+        assert_eq!(measured_bytes_since(&conn, "drive_b", hour_ts, "etw")?, 6000);
+        assert_eq!(measured_bytes_since(&conn, "drive_a", hour_ts + 3600, "etw")?, 0);
+
+        // 5. day_detail filters top_folders (as well as processes/hourly/total) by drive_id
+        let detail_a = day_detail(&conn, Some("drive_a"), today)?;
+        assert_eq!(detail_a.total_bytes, 20 * 512_000);
+        assert_eq!(
+            detail_a.top_folders,
+            vec![
+                ("C:\\shared".to_string(), 1000),
+                ("C:\\only_a".to_string(), 500),
+            ]
+        );
+        let detail_b = day_detail(&conn, Some("drive_b"), today)?;
+        assert_eq!(detail_b.total_bytes, 50 * 512_000);
+        assert_eq!(
+            detail_b.top_folders,
+            vec![
+                ("D:\\only_b".to_string(), 5000),
+                ("C:\\shared".to_string(), 3000),
+            ]
+        );
+        let detail_all = day_detail(&conn, None, today)?;
+        assert_eq!(detail_all.total_bytes, 70 * 512_000);
+        assert_eq!(detail_all.top_folders[0], ("C:\\legacy".to_string(), 8000));
+        assert_eq!(detail_all.top_folders[1], ("D:\\only_b".to_string(), 5000));
+        assert_eq!(detail_all.top_folders[2], ("C:\\shared".to_string(), 4000));
 
         Ok(())
     }
