@@ -175,17 +175,36 @@ pub fn activate_existing_instance(event_name: &str) {
     }
 }
 
-/// Acquires the single-instance guard. If another instance is already running,
-/// brings it to foreground, logs the event, and exits the current process.
-pub fn acquire_or_activate() -> SingleInstanceGuard {
+/// Acquires the single-instance guard with awareness of whether this launch requested `--minimized`.
+///
+/// If another instance is already running:
+/// - When `start_minimized` is `true`, exits silently with status 0 without signaling or unhiding
+///   the existing window.
+/// - When `start_minimized` is `false`, signals the existing instance to restore/focus its window
+///   and exits with status 0.
+pub fn acquire_or_activate_with_mode(start_minimized: bool) -> SingleInstanceGuard {
     match try_acquire_single_instance(DEFAULT_MUTEX_NAME, DEFAULT_EVENT_NAME) {
         SingleInstanceResult::Acquired(guard) => guard,
         SingleInstanceResult::AlreadyRunning => {
-            crate::logger::log_info("Another instance of Estus is already running. Bringing it forward and exiting.");
-            activate_existing_instance(DEFAULT_EVENT_NAME);
+            if start_minimized {
+                crate::logger::log_info(
+                    "Another instance is already running; --minimized launch exiting silently.",
+                );
+            } else {
+                crate::logger::log_info(
+                    "Another instance of Estus is already running. Bringing it forward and exiting.",
+                );
+                activate_existing_instance(DEFAULT_EVENT_NAME);
+            }
             std::process::exit(0);
         }
     }
+}
+
+/// Acquires the single-instance guard. If another instance is already running,
+/// brings it to foreground, logs the event, and exits the current process.
+pub fn acquire_or_activate() -> SingleInstanceGuard {
+    acquire_or_activate_with_mode(false)
 }
 
 #[cfg(test)]

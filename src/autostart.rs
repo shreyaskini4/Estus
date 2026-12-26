@@ -515,6 +515,139 @@ pub fn create_task_from_xml(exe_path: &str, working_dir: &str, user_id: Option<&
     Ok(())
 }
 
+/// Returns `true` if a Run registry value name or command string belongs to a legacy Estus entry.
+pub fn is_legacy_run_value(name: &str, value_data: Option<&str>) -> bool {
+    if name.trim().eq_ignore_ascii_case("estus") {
+        return true;
+    }
+    value_data.is_some_and(|v| v.to_ascii_lowercase().contains("estus.exe"))
+}
+
+/// Returns `true` if a Startup folder filename matches a legacy Estus shortcut (`Estus*.lnk`, case-insensitive).
+pub fn is_legacy_startup_shortcut(file_name: &str) -> bool {
+    let lower = file_name.trim().to_ascii_lowercase();
+    lower.starts_with("estus") && lower.ends_with(".lnk")
+}
+
+#[cfg(windows)]
+fn cleanup_legacy_run_key(hive: &windows_registry::Key, hive_label: &str) -> Vec<String> {
+    let mut removed = Vec::new();
+    let subkey = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    let key = match hive.options().read().write().open(subkey) {
+        Ok(k) => k,
+        Err(e) => {
+            crate::logger::log_debug(&format!(
+                "Skipping legacy Run key cleanup for {hive_label}\\{subkey}: {e}"
+            ));
+            return removed;
+        }
+    };
+
+    let Ok(values) = key.values() else {
+        return removed;
+    };
+
+    let to_remove: Vec<String> = values
+        .filter_map(|(name, value)| {
+            let data = String::try_from(value).ok();
+            if is_legacy_run_value(&name, data.as_deref()) {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    for name in to_remove {
+        let desc = format!("{hive_label}\\{subkey}\\{name}");
+        match key.remove_value(&name) {
+            Ok(()) => {
+                crate::logger::log_info(&format!("Removed legacy autostart entry: {desc}"));
+                removed.push(desc);
+            }
+            Err(e) => {
+                crate::logger::log_warn(&format!(
+                    "Failed to remove legacy autostart entry {desc}: {e}"
+                ));
+            }
+        }
+    }
+
+    removed
+}
+
+fn cleanup_legacy_startup_dir(dir: &Path) -> Vec<String> {
+    let mut removed = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return removed;
+    };
+
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let file_name_str = file_name.to_string_lossy();
+        if !is_legacy_startup_shortcut(&file_name_str) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let desc = path.display().to_string();
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                crate::logger::log_info(&format!("Removed legacy startup shortcut: {desc}"));
+                removed.push(desc);
+            }
+            Err(e) => {
+                crate::logger::log_warn(&format!(
+                    "Failed to remove legacy startup shortcut {desc}: {e}"
+                ));
+            }
+        }
+    }
+
+    removed
+}
+
+/// Scans legacy Windows autostart locations (HKCU/HKLM `Run` registry keys and per-user/all-users
+/// `Startup` folders) and deletes any obsolete Estus entries found.
+/// Returns the list of removed item descriptions.
+pub fn cleanup_legacy_autostart() -> Vec<String> {
+    let mut removed = Vec::new();
+
+    #[cfg(windows)]
+    {
+        removed.extend(cleanup_legacy_run_key(
+            windows_registry::CURRENT_USER,
+            "HKCU",
+        ));
+        removed.extend(cleanup_legacy_run_key(
+            windows_registry::LOCAL_MACHINE,
+            "HKLM",
+        ));
+    }
+
+    for env_var in ["APPDATA", "ProgramData"] {
+        if let Some(base) = std::env::var_os(env_var)
+            && !base.is_empty()
+        {
+            let startup_dir = PathBuf::from(base)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup");
+            removed.extend(cleanup_legacy_startup_dir(&startup_dir));
+        }
+    }
+
+    if removed.is_empty() {
+        crate::logger::log_debug("Legacy autostart cleanup: no legacy entries found.");
+    }
+
+    removed
+}
+
 /// Enables autostart by registering a scheduled task from XML pointing to the current executable with `--minimized`.
 pub fn enable() -> Result<()> {
     let current_exe = std::env::current_exe()?;
@@ -529,6 +662,7 @@ pub fn enable() -> Result<()> {
     let user_id = current_user_id();
 
     create_task_from_xml(exe_path, working_dir, user_id.as_deref())?;
+    let _ = cleanup_legacy_autostart();
     crate::logger::log_info("Successfully configured autostart task via XML");
     Ok(())
 }
@@ -536,6 +670,7 @@ pub fn enable() -> Result<()> {
 /// Unconditionally recreates the Estus autostart scheduled task from XML.
 pub fn repair() -> Result<()> {
     crate::logger::log_info("Repairing autostart scheduled task...");
+    // enable() also invokes cleanup_legacy_autostart() once the scheduled task is created.
     match enable() {
         Ok(()) => {
             crate::logger::log_info("Autostart scheduled task repaired successfully");
@@ -1004,5 +1139,31 @@ Task To Run:                          D:\Old\estus.exe --minimized
     fn test_sync_task_with_settings_when_disabled() {
         let res = sync_task_with_settings(false);
         assert!(!res.unwrap());
+    }
+
+    #[test]
+    fn test_is_legacy_startup_entry() {
+        // Run key values
+        assert!(is_legacy_run_value("Estus", None));
+        assert!(is_legacy_run_value("estus", Some(r"C:\Apps\something.exe")));
+        assert!(is_legacy_run_value("  ESTUS  ", None));
+        assert!(is_legacy_run_value(
+            "EstusMonitor",
+            Some(r#""C:\Program Files\Estus\estus.exe" --minimized"#)
+        ));
+        assert!(is_legacy_run_value("OldApp", Some(r"D:\Tools\ESTUS.EXE")));
+        assert!(!is_legacy_run_value(
+            "Steam",
+            Some(r#""C:\Program Files (x86)\Steam\steam.exe" -silent"#)
+        ));
+        assert!(!is_legacy_run_value("OtherApp", None));
+
+        // Startup folder shortcuts
+        assert!(is_legacy_startup_shortcut("estus.lnk"));
+        assert!(is_legacy_startup_shortcut("Estus.LNK"));
+        assert!(is_legacy_startup_shortcut("Estus - Shortcut.lnk"));
+        assert!(!is_legacy_startup_shortcut("Steam.lnk"));
+        assert!(!is_legacy_startup_shortcut("estus.txt"));
+        assert!(!is_legacy_startup_shortcut("not-estus.lnk"));
     }
 }

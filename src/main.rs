@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+pub mod accuracy_check;
 pub mod advisor;
 pub mod analytics;
 pub mod app_core;
@@ -44,6 +45,7 @@ fn main() -> eframe::Result<()> {
     // Install panic hook so uncaught panics are captured into estus.log and ETW session is stopped
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
+        crate::app_core::stop_active_etw();
         crate::etw::stop_stale_session();
         let panic_msg = crate::logger::format_panic_info(panic_info);
         crate::logger::log_error(&panic_msg);
@@ -66,8 +68,10 @@ fn main() -> eframe::Result<()> {
         return crate::screenshot::run_screenshot(out_path, tab);
     }
 
-    // Single-instance guard: if another instance is running, bring it forward and exit cleanly
-    let single_instance = Arc::new(crate::single_instance::acquire_or_activate());
+    // Single-instance guard: if another instance is running, bring it forward (unless --minimized) and exit cleanly
+    let single_instance = Arc::new(crate::single_instance::acquire_or_activate_with_mode(
+        start_minimized,
+    ));
 
     crate::logger::log_info(&format!(
         "Estus starting up (minimized: {})",
@@ -87,6 +91,9 @@ fn main() -> eframe::Result<()> {
 
     // 2. Ensure application data and log directories exist on startup
     app_core::init_app_environment(&state);
+
+    // 2b. Remove any legacy Run-key or Startup-folder autostart entries
+    crate::autostart::cleanup_legacy_autostart();
 
     // 3. Self-heal autostart task on startup if enabled and missing/stale/restricted
     app_core::self_heal_autostart(&state);
@@ -172,6 +179,8 @@ fn main() -> eframe::Result<()> {
                         }
                         if let Ok(s) = state_clone.lock()
                             && s.should_quit {
+                                crate::app_core::stop_active_etw();
+                                crate::etw::stop_stale_session();
                                 app_core::take_exit_snapshot(&state_clone);
                                 ctx_clone.send_viewport_cmd(egui::ViewportCommand::Close);
                                 std::process::exit(0);
@@ -189,6 +198,7 @@ fn main() -> eframe::Result<()> {
     );
 
     // Take a final snapshot and stop any ETW trace session on graceful app exit
+    crate::app_core::stop_active_etw();
     crate::etw::stop_stale_session();
     app_core::take_exit_snapshot(&state);
 
@@ -200,6 +210,9 @@ fn main() -> eframe::Result<()> {
     }
     res
 }
+
+#[cfg(test)]
+mod perdrive_tests;
 
 #[cfg(test)]
 mod tests {
