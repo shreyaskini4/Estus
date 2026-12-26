@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+pub mod accuracy_check;
 pub mod advisor;
 pub mod analytics;
 pub mod app_core;
@@ -22,25 +23,44 @@ pub mod ui;
 pub mod update_check;
 pub mod webhooks;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+static LAUNCHED_MINIMIZED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` if this process was launched with `--minimized` or `--tray`.
+pub fn launched_minimized() -> bool {
+    LAUNCHED_MINIMIZED.load(Ordering::Relaxed)
+}
+
+/// Checks CLI arguments for `--minimized` or `--tray` (trimmed, ASCII case-insensitive).
+fn parse_start_minimized(args: &[String]) -> bool {
+    args.iter().skip(1).any(|arg| {
+        let trimmed = arg.trim();
+        trimmed.eq_ignore_ascii_case("--minimized") || trimmed.eq_ignore_ascii_case("--tray")
+    })
+}
 
 fn main() -> eframe::Result<()> {
     // Install panic hook so uncaught panics are captured into estus.log and ETW session is stopped
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
+        crate::app_core::stop_active_etw();
         crate::etw::stop_stale_session();
         let panic_msg = crate::logger::format_panic_info(panic_info);
         crate::logger::log_error(&panic_msg);
         default_hook(panic_info);
     }));
 
-    // Log startup context immediately (before single-instance check exits) so we can tell
-    // whether Task Scheduler launched the process at all and with what args/CWD/exe path.
+    // Parse startup flags and log startup context immediately (before single-instance check exits)
+    // so we can tell whether Task Scheduler launched the process at all and with what args/CWD/exe path.
     let cli_args: Vec<String> = std::env::args().collect();
+    let start_minimized = parse_start_minimized(&cli_args);
+    LAUNCHED_MINIMIZED.store(start_minimized, Ordering::Relaxed);
     let cwd = std::env::current_dir();
     let exe = std::env::current_exe();
     crate::logger::log_info(&format!(
-        "Process start: args={cli_args:?}, cwd={cwd:?}, exe={exe:?}"
+        "Process start: args={cli_args:?}, start_minimized={start_minimized}, cwd={cwd:?}, exe={exe:?}"
     ));
 
     // Hidden screenshot capture mode (renders sample data at 1000x680, saves PNG, exits)
@@ -48,11 +68,10 @@ fn main() -> eframe::Result<()> {
         return crate::screenshot::run_screenshot(out_path, tab);
     }
 
-    // Single-instance guard: if another instance is running, bring it forward and exit cleanly
-    let single_instance = Arc::new(crate::single_instance::acquire_or_activate());
-
-    // Inspect CLI arguments for startup flags
-    let start_minimized = std::env::args().any(|arg| arg == "--minimized");
+    // Single-instance guard: if another instance is running, bring it forward (unless --minimized) and exit cleanly
+    let single_instance = Arc::new(crate::single_instance::acquire_or_activate_with_mode(
+        start_minimized,
+    ));
 
     crate::logger::log_info(&format!(
         "Estus starting up (minimized: {})",
@@ -63,17 +82,21 @@ fn main() -> eframe::Result<()> {
     let settings = app_core::Settings::load();
     let state = app_core::new_app_state(settings.clone());
 
+    if start_minimized
+        && let Ok(mut s) = state.lock()
+    {
+        s.show_window = false;
+        s.is_logon_startup = true;
+    }
+
     // 2. Ensure application data and log directories exist on startup
     app_core::init_app_environment(&state);
 
+    // 2b. Remove any legacy Run-key or Startup-folder autostart entries
+    crate::autostart::cleanup_legacy_autostart();
+
     // 3. Self-heal autostart task on startup if enabled and missing/stale/restricted
     app_core::self_heal_autostart(&state);
-
-    if start_minimized
-        && let Ok(mut s) = state.lock() {
-            s.show_window = false;
-            s.is_logon_startup = true;
-        }
 
     // 4. Clean up any stale ETW session from a previous crash and start background workers
     crate::etw::stop_stale_session();
@@ -156,6 +179,8 @@ fn main() -> eframe::Result<()> {
                         }
                         if let Ok(s) = state_clone.lock()
                             && s.should_quit {
+                                crate::app_core::stop_active_etw();
+                                crate::etw::stop_stale_session();
                                 app_core::take_exit_snapshot(&state_clone);
                                 ctx_clone.send_viewport_cmd(egui::ViewportCommand::Close);
                                 std::process::exit(0);
@@ -173,6 +198,7 @@ fn main() -> eframe::Result<()> {
     );
 
     // Take a final snapshot and stop any ETW trace session on graceful app exit
+    crate::app_core::stop_active_etw();
     crate::etw::stop_stale_session();
     app_core::take_exit_snapshot(&state);
 
@@ -183,4 +209,27 @@ fn main() -> eframe::Result<()> {
         crate::logger::log_error(&format!("eframe::run_native returned error: {e}"));
     }
     res
+}
+
+#[cfg(test)]
+mod perdrive_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_start_minimized() {
+        let s = |vals: &[&str]| vals.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        assert!(!parse_start_minimized(&s(&[])));
+        assert!(!parse_start_minimized(&s(&["estus.exe"])));
+        assert!(!parse_start_minimized(&s(&["--minimized"]))); // argv[0] skipped
+        assert!(parse_start_minimized(&s(&["estus.exe", "--minimized"])));
+        assert!(parse_start_minimized(&s(&["estus.exe", "--MINIMIZED"])));
+        assert!(parse_start_minimized(&s(&["estus.exe", "  --Minimized  "])));
+        assert!(parse_start_minimized(&s(&["estus.exe", "--tray"])));
+        assert!(parse_start_minimized(&s(&["estus.exe", " --TRAY "])));
+        assert!(parse_start_minimized(&s(&["estus.exe", "--foo", "--tray"])));
+        assert!(!parse_start_minimized(&s(&["estus.exe", "--other"])));
+    }
 }

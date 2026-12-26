@@ -7,17 +7,23 @@ use egui_plot::{Bar, BarChart, GridInput, GridMark, HLine, HoverPosition, LineSt
 
 use crate::analytics::{is_daily_threshold_exceeded, writes_per_power_on_hour_gb, BYTES_PER_GB};
 use crate::db::{DailyWrites, DayDetail, HourlyWrites};
+use crate::etw::WriteSource;
 use crate::projection::{avg_14d_daily_bytes, project_lifespan, MAX_WHAT_IF_CUT_PCT};
+use crate::smart::DriveInfo;
 use crate::theme::{
     self, AppIcon, Theme, FONT_BODY, FONT_HEADING, FONT_HERO, FONT_LABEL, FONT_MONO, RADIUS_MD,
     RADIUS_XS, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS,
 };
+use crate::ui::sidebar::{drive_display_name, wear_severity_color};
 use crate::ui::{format_bytes, format_with_commas, SsdWatchApp, UiSnapshot};
 
 const GAUGE_ANIM_DURATION_SECS: f32 = 0.45;
 const CHART_DAYS: usize = 30;
 const HEATMAP_MAX_DAYS: usize = 14;
 const HEATMAP_MIN_DAYS: usize = 7;
+const COVERAGE_TOOLTIP: &str = "Coverage compares logical file writes observed by Estus \
+(ETW/sysinfo) against physical host writes reported by SMART. Logical and physical totals \
+can differ due to write amplification, pagefile/metadata I/O, caching, or unattributed system writes.";
 
 /// Renders the main Dashboard detail pane:
 /// header, segmented life bar, open key-figures strip, What-If projection slider,
@@ -40,22 +46,32 @@ pub fn render(ui: &mut Ui, theme: &Theme, app: &mut SsdWatchApp, snap: &UiSnapsh
         .id_salt("dashboard_detail_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let anim_fraction = compute_life_bar_animation(app, snap, ui.ctx());
-            super::widgets::segmented_life_bar(
-                ui,
-                theme,
-                snap.selected_snapshot.as_ref().map(|s| s.percent_used),
-                anim_fraction,
-            );
+            if snap.selected_drive_id.is_some() {
+                let anim_fraction = compute_life_bar_animation(app, snap, ui.ctx());
+                super::widgets::segmented_life_bar(
+                    ui,
+                    theme,
+                    snap.selected_snapshot.as_ref().map(|s| s.percent_used),
+                    anim_fraction,
+                );
 
-            ui.add_space(SPACE_XL);
-            render_key_figures_strip(ui, theme, app, snap);
+                ui.add_space(SPACE_XL);
+                render_key_figures_strip(ui, theme, app, snap);
 
-            ui.add_space(SPACE_LG);
-            paint_hairline_divider(ui, theme);
-            ui.add_space(SPACE_LG);
+                ui.add_space(SPACE_LG);
+                paint_hairline_divider(ui, theme);
+                ui.add_space(SPACE_LG);
 
-            render_daily_writes_chart(ui, theme, app, snap);
+                render_daily_writes_chart(ui, theme, app, snap);
+            } else {
+                render_all_drives_overview(ui, theme, app, snap);
+
+                ui.add_space(SPACE_LG);
+                paint_hairline_divider(ui, theme);
+                ui.add_space(SPACE_LG);
+
+                render_stacked_daily_writes_chart(ui, theme, app, snap);
+            }
 
             let mut close_detail = false;
             if let Some(detail) = app.selected_day_detail.as_ref() {
@@ -108,13 +124,8 @@ fn compute_life_bar_animation(
 }
 
 fn render_header(ui: &mut Ui, theme: &Theme, app: &mut SsdWatchApp, snap: &UiSnapshot) {
-    let (title, subtitle, icon) = if let Some(drive) = &snap.selected_drive {
-        let name = drive
-            .nickname
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&drive.model)
-            .to_string();
+    let (title, subtitle, source_subtitle, icon) = if let Some(drive) = &snap.selected_drive {
+        let name = drive_display_name(drive).to_string();
         let sub = format!(
             "{}  |  S/N: {}  |  {}  |  {}",
             drive.model,
@@ -122,12 +133,13 @@ fn render_header(ui: &mut Ui, theme: &Theme, app: &mut SsdWatchApp, snap: &UiSna
             format_bytes(drive.capacity_bytes),
             drive.protocol
         );
+        let source_sub = Some(single_drive_write_source_subtitle(snap.write_source, &name));
         let ic = if drive.protocol.eq_ignore_ascii_case("nvme") {
             AppIcon::DriveNvme
         } else {
             AppIcon::DriveSata
         };
-        (name, sub, ic)
+        (name, sub, source_sub, ic)
     } else {
         let enabled_drives: Vec<_> = snap.detected_drives.iter().filter(|d| d.enabled).collect();
         let total_cap: u64 = enabled_drives.iter().map(|d| d.capacity_bytes).sum();
@@ -145,7 +157,7 @@ fn render_header(ui: &mut Ui, theme: &Theme, app: &mut SsdWatchApp, snap: &UiSna
                 format_bytes(total_cap)
             )
         };
-        ("All Drives".to_string(), sub, AppIcon::DriveAll)
+        ("All Drives".to_string(), sub, None, AppIcon::DriveAll)
     };
 
     ui.horizontal_wrapped(|ui| {
@@ -167,6 +179,18 @@ fn render_header(ui: &mut Ui, theme: &Theme, app: &mut SsdWatchApp, snap: &UiSna
                     .font(egui::FontId::new(FONT_MONO, egui::FontFamily::Monospace))
                     .color(theme.text_secondary),
             );
+            if let Some(src_sub) = &source_subtitle {
+                let src_color = if snap.write_source == WriteSource::Sysinfo {
+                    theme.accent_text
+                } else {
+                    theme.text_muted
+                };
+                ui.label(
+                    egui::RichText::new(src_sub)
+                        .size(FONT_LABEL)
+                        .color(src_color),
+                );
+            }
         });
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -244,8 +268,11 @@ fn render_key_figures_strip(
         today,
     );
 
-    let enabled_count = snap.detected_drives.iter().filter(|d| d.enabled).count();
-    let is_all_drives = snap.selected_drive_id.is_none();
+    let coverage_ratio = snap
+        .selected_drive_id
+        .as_deref()
+        .and_then(|id| snap.per_drive_coverage.get(id).copied());
+    let coverage_text = format_coverage(coverage_ratio);
 
     let pct_val = if has_snapshot {
         format!("{wear_pct}%")
@@ -261,11 +288,6 @@ fn render_key_figures_strip(
     };
     let pct_sub = if !has_snapshot {
         Some("Awaiting SMART".to_string())
-    } else if is_all_drives {
-        Some(format!(
-            "Max across {enabled_count} {}",
-            if enabled_count == 1 { "drive" } else { "drives" }
-        ))
     } else {
         Some(format!("{}% remaining", 100u8.saturating_sub(wear_pct)))
     };
@@ -275,15 +297,7 @@ fn render_key_figures_strip(
     } else {
         "N/A".to_string()
     };
-    let writes_sub = if is_all_drives {
-        Some(format!(
-            "{enabled_count} {}  |  Read: {}",
-            if enabled_count == 1 { "drive" } else { "drives" },
-            format_bytes(total_read)
-        ))
-    } else {
-        Some(format!("Read: {}", format_bytes(total_read)))
-    };
+    let writes_sub = Some(format!("Read: {}", format_bytes(total_read)));
 
     let today_val = format_bytes(today_bytes);
     let today_sub = if today_dw.gap_bytes > 0 {
@@ -371,14 +385,28 @@ fn render_key_figures_strip(
     };
 
     let meta_line = format!(
-        "AVAILABLE SPARE: {spare_text}  |  POWER-ON: {hours_text}  |  POWER CYCLES: {cycles_text}  |  WRITES/HR: {rate_text}"
+        "AVAILABLE SPARE: {spare_text}  |  POWER-ON: {hours_text}  |  POWER CYCLES: {cycles_text}  |  WRITES/HR: {rate_text}  |  "
     );
-    ui.label(
-        egui::RichText::new(meta_line)
-            .size(FONT_MONO)
-            .font(egui::FontId::new(FONT_MONO, egui::FontFamily::Monospace))
-            .color(theme.text_secondary),
-    );
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.label(
+            egui::RichText::new(meta_line)
+                .size(FONT_MONO)
+                .font(egui::FontId::new(FONT_MONO, egui::FontFamily::Monospace))
+                .color(theme.text_secondary),
+        );
+        ui.label(
+            egui::RichText::new(format!("COVERAGE: {coverage_text}"))
+                .size(FONT_MONO)
+                .font(egui::FontId::new(FONT_MONO, egui::FontFamily::Monospace))
+                .color(if coverage_ratio.is_some() {
+                    theme.text_primary
+                } else {
+                    theme.text_muted
+                }),
+        )
+        .on_hover_text(COVERAGE_TOOLTIP);
+    });
 
     if has_snapshot {
         ui.add_space(SPACE_SM);
@@ -439,6 +467,368 @@ fn render_what_if_bar(
         });
 }
 
+fn render_all_drives_overview(
+    ui: &mut Ui,
+    theme: &Theme,
+    app: &mut SsdWatchApp,
+    snap: &UiSnapshot,
+) {
+    let enabled_drives: Vec<&DriveInfo> =
+        snap.detected_drives.iter().filter(|d| d.enabled).collect();
+    let today = Local::now().date_naive();
+    let threshold_gb = snap.settings.alert_threshold_gb;
+
+    theme::section_header(
+        ui,
+        theme,
+        "Per-Drive Overview",
+        Some("Click a drive row to inspect details"),
+    );
+    ui.add_space(SPACE_SM);
+
+    if enabled_drives.is_empty() {
+        ui.label(
+            egui::RichText::new("No enabled drives configured. Enable a drive in Settings.")
+                .size(FONT_BODY)
+                .color(theme.text_secondary),
+        );
+        return;
+    }
+
+    let avail_w = ui.available_width().max(260.0);
+    let show_sparkline = avail_w >= 480.0;
+    let wear_w = 68.0_f32;
+    let today_w = 88.0_f32;
+    let spark_w = if show_sparkline { 92.0_f32 } else { 0.0_f32 };
+    let cov_w = 72.0_f32;
+    let col_gap = SPACE_MD;
+    let num_gaps = if show_sparkline { 4.0 } else { 3.0 };
+    let drive_w =
+        (avail_w - wear_w - today_w - spark_w - cov_w - col_gap * num_gaps - SPACE_SM * 2.0)
+            .max(96.0);
+
+    // Table column headers
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(SPACE_SM);
+        ui.allocate_ui_with_layout(
+            Vec2::new(drive_w, 18.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new("DRIVE")
+                        .size(FONT_LABEL)
+                        .font(theme::ui_medium(FONT_LABEL))
+                        .color(theme.text_muted),
+                );
+            },
+        );
+        ui.add_space(col_gap);
+        ui.allocate_ui_with_layout(
+            Vec2::new(wear_w, 18.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new("WEAR")
+                        .size(FONT_LABEL)
+                        .font(theme::ui_medium(FONT_LABEL))
+                        .color(theme.text_muted),
+                );
+            },
+        );
+        ui.add_space(col_gap);
+        ui.allocate_ui_with_layout(
+            Vec2::new(today_w, 18.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new("TODAY")
+                        .size(FONT_LABEL)
+                        .font(theme::ui_medium(FONT_LABEL))
+                        .color(theme.text_muted),
+                );
+            },
+        );
+        if show_sparkline {
+            ui.add_space(col_gap);
+            ui.allocate_ui_with_layout(
+                Vec2::new(spark_w, 18.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.label(
+                        egui::RichText::new("30-DAY")
+                            .size(FONT_LABEL)
+                            .font(theme::ui_medium(FONT_LABEL))
+                            .color(theme.text_muted),
+                    );
+                },
+            );
+        }
+        ui.add_space(col_gap);
+        ui.allocate_ui_with_layout(
+            Vec2::new(cov_w, 18.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new("COVERAGE")
+                        .size(FONT_LABEL)
+                        .font(theme::ui_medium(FONT_LABEL))
+                        .color(theme.text_muted),
+                )
+                .on_hover_text(COVERAGE_TOOLTIP);
+            },
+        );
+    });
+    ui.add_space(SPACE_XS);
+    paint_hairline_divider(ui, theme);
+
+    let mut combined_total_bytes = 0u64;
+    let mut combined_today_bytes = 0u64;
+    let mut any_snapshot = false;
+    let mut clicked_drive_id: Option<String> = None;
+
+    for (idx, drive) in enabled_drives.iter().enumerate() {
+        let drive_color = drive_series_color(theme, idx);
+        let name = drive_display_name(drive);
+        let smart_snap = snap.per_drive_snapshots.get(&drive.id);
+        let wear_opt = smart_snap.map(|s| s.percent_used);
+        if let Some(s) = smart_snap {
+            any_snapshot = true;
+            combined_total_bytes = combined_total_bytes.saturating_add(s.host_bytes_written());
+        }
+
+        let daily = snap
+            .per_drive_daily_writes
+            .get(&drive.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let series = build_30_day_series(daily, today);
+        let today_bytes = series.last().map(|d| d.total_bytes()).unwrap_or(0);
+        combined_today_bytes = combined_today_bytes.saturating_add(today_bytes);
+        let exceeded = is_daily_threshold_exceeded(today_bytes, threshold_gb);
+
+        let coverage_opt = snap.per_drive_coverage.get(&drive.id).copied();
+        let coverage_text = format_coverage(coverage_opt);
+
+        let row_h = 38.0_f32;
+        let (row_rect, row_resp) =
+            ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::click());
+        let hovered = row_resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            if ui.is_rect_visible(row_rect) {
+                ui.painter()
+                    .rect_filled(row_rect, CornerRadius::same(RADIUS_XS as u8), theme.bg_surface);
+            }
+        }
+
+        if ui.is_rect_visible(row_rect) {
+            let painter = ui.painter();
+            let center_y = row_rect.center().y;
+            let mono_font = egui::FontId::new(FONT_MONO, egui::FontFamily::Monospace);
+
+            let mut x = row_rect.left() + SPACE_SM;
+
+            // Color swatch + Drive nickname
+            let swatch_rect = Rect::from_center_size(
+                Pos2::new(x + 4.0, center_y),
+                Vec2::new(8.0, 12.0),
+            );
+            painter.rect_filled(swatch_rect, CornerRadius::same(RADIUS_XS as u8), drive_color);
+
+            let text_left = x + 16.0;
+            let name_galley = painter.layout_no_wrap(
+                name.to_string(),
+                theme::ui_medium(FONT_BODY),
+                theme.text_primary,
+            );
+            let name_pos = Pos2::new(text_left, center_y - name_galley.size().y * 0.5);
+            painter
+                .with_clip_rect(Rect::from_min_max(
+                    Pos2::new(text_left, row_rect.top()),
+                    Pos2::new(x + drive_w, row_rect.bottom()),
+                ))
+                .galley(name_pos, name_galley, theme.text_primary);
+
+            x += drive_w + col_gap;
+
+            // Wear %
+            let (wear_text, wear_color) = match wear_opt {
+                Some(w) => (format!("{w}%"), wear_severity_color(theme, w)),
+                None => ("N/A".to_string(), theme.text_muted),
+            };
+            painter.text(
+                Pos2::new(x + wear_w, center_y),
+                egui::Align2::RIGHT_CENTER,
+                wear_text,
+                mono_font.clone(),
+                wear_color,
+            );
+
+            x += wear_w + col_gap;
+
+            // Written today
+            let today_color = if exceeded {
+                theme.health_red
+            } else {
+                theme.text_primary
+            };
+            painter.text(
+                Pos2::new(x + today_w, center_y),
+                egui::Align2::RIGHT_CENTER,
+                format_bytes(today_bytes),
+                mono_font.clone(),
+                today_color,
+            );
+
+            if show_sparkline {
+                x += today_w + col_gap;
+                let spark_rect = Rect::from_min_size(
+                    Pos2::new(x + 2.0, center_y - 8.0),
+                    Vec2::new(spark_w - 2.0, 16.0),
+                );
+                paint_30d_sparkline(painter, theme, spark_rect, &series, drive_color);
+                x += spark_w + col_gap;
+            } else {
+                x += today_w + col_gap;
+            }
+
+            // Coverage %
+            let cov_color = if coverage_opt.is_some() {
+                theme.text_secondary
+            } else {
+                theme.text_muted
+            };
+            painter.text(
+                Pos2::new(x + cov_w, center_y),
+                egui::Align2::RIGHT_CENTER,
+                coverage_text.clone(),
+                mono_font,
+                cov_color,
+            );
+
+            // 1px bottom hairline
+            painter.line_segment(
+                [
+                    Pos2::new(row_rect.left(), row_rect.bottom()),
+                    Pos2::new(row_rect.right(), row_rect.bottom()),
+                ],
+                Stroke::new(1.0, theme.border_subtle),
+            );
+        }
+
+        let total_30d: u64 = series.iter().map(|d| d.total_bytes()).sum();
+        let tooltip = format!(
+            "{name}\n{}  ·  {}  ·  {}\n30-day writes: {}\nCoverage: {} (logical vs physical SMART)",
+            drive.model,
+            format_bytes(drive.capacity_bytes),
+            drive.protocol,
+            format_bytes(total_30d),
+            coverage_text,
+        );
+        if row_resp.on_hover_text(tooltip).clicked() {
+            clicked_drive_id = Some(drive.id.clone());
+        }
+    }
+
+    if let Some(drive_id) = clicked_drive_id {
+        if let Ok(mut s) = app.state.lock() {
+            s.selected_drive_id = Some(drive_id);
+            s.mark_data_changed();
+        }
+        app.selected_day = None;
+        app.selected_day_detail = None;
+    }
+
+    ui.add_space(SPACE_SM);
+    let summary = if any_snapshot {
+        format_combined_summary(
+            enabled_drives.len(),
+            combined_total_bytes,
+            combined_today_bytes,
+        )
+    } else {
+        let drive_word = if enabled_drives.len() == 1 {
+            "drive"
+        } else {
+            "drives"
+        };
+        format!(
+            "Combined across {} {drive_word}: N/A total · {} today",
+            enabled_drives.len(),
+            format_bytes(combined_today_bytes)
+        )
+    };
+    ui.label(
+        egui::RichText::new(summary)
+            .size(FONT_MONO)
+            .font(egui::FontId::new(FONT_MONO, egui::FontFamily::Monospace))
+            .color(theme.text_secondary),
+    );
+}
+
+fn paint_30d_sparkline(
+    painter: &egui::Painter,
+    theme: &Theme,
+    rect: Rect,
+    series: &[DailyWrites],
+    today_color: Color32,
+) {
+    let baseline_y = rect.bottom() - 1.0;
+    if series.is_empty() {
+        painter.line_segment(
+            [
+                Pos2::new(rect.left(), baseline_y),
+                Pos2::new(rect.right(), baseline_y),
+            ],
+            Stroke::new(1.0, theme.border_subtle),
+        );
+        return;
+    }
+
+    let n = series.len();
+    let max_bytes = series.iter().map(|d| d.total_bytes()).max().unwrap_or(0);
+    if max_bytes == 0 {
+        painter.line_segment(
+            [
+                Pos2::new(rect.left(), baseline_y),
+                Pos2::new(rect.right(), baseline_y),
+            ],
+            Stroke::new(1.0, theme.border_subtle),
+        );
+        return;
+    }
+
+    let gap = 1.0_f32;
+    let total_gap = gap * (n.saturating_sub(1) as f32);
+    let bar_w = ((rect.width() - total_gap) / n as f32).max(1.0);
+    let max_h = (rect.height() - 2.0).max(2.0);
+    let prior_bar_color = lerp_opaque(theme.text_secondary, theme.border_strong, 0.45);
+
+    for (i, dw) in series.iter().enumerate() {
+        let is_today = i + 1 == n;
+        let bytes = dw.total_bytes();
+        let x = rect.left() + i as f32 * (bar_w + gap);
+        let bar_h = if bytes > 0 {
+            ((bytes as f32 / max_bytes as f32) * max_h).max(2.0)
+        } else {
+            1.0
+        };
+        let color = if is_today {
+            today_color
+        } else if bytes > 0 {
+            prior_bar_color
+        } else {
+            theme.border_subtle
+        };
+        let bar_rect = Rect::from_min_max(
+            Pos2::new(x, rect.bottom() - bar_h),
+            Pos2::new(x + bar_w, rect.bottom()),
+        );
+        painter.rect_filled(bar_rect, CornerRadius::ZERO, color);
+    }
+}
+
 fn render_daily_writes_chart(
     ui: &mut Ui,
     theme: &Theme,
@@ -449,15 +839,10 @@ fn render_daily_writes_chart(
     let series = build_30_day_series(&snap.selected_daily_writes, today);
     let threshold_gb = snap.settings.alert_threshold_gb;
 
-    let prior_color = theme.text_muted.gamma_multiply(0.55);
+    let prior_color = lerp_opaque(theme.text_secondary, theme.border_strong, 0.35);
     let today_color = theme.accent;
     let gap_stroke = Stroke::new(1.0, theme.health_amber);
-    let gap_fill = Color32::from_rgba_unmultiplied(
-        theme.bg_base.r(),
-        theme.bg_base.g(),
-        theme.bg_base.b(),
-        140,
-    );
+    let gap_fill = theme.bg_base;
 
     ui.horizontal_wrapped(|ui| {
         theme::section_header(
@@ -642,6 +1027,225 @@ fn render_daily_writes_chart(
                 .and_then(|conn| {
                     crate::db::day_detail(&conn, snap.selected_drive_id.as_deref(), date).ok()
                 });
+        }
+    }
+}
+
+fn render_stacked_daily_writes_chart(
+    ui: &mut Ui,
+    theme: &Theme,
+    app: &mut SsdWatchApp,
+    snap: &UiSnapshot,
+) {
+    let today = Local::now().date_naive();
+    let enabled_drives: Vec<(String, String)> = snap
+        .detected_drives
+        .iter()
+        .filter(|d| d.enabled)
+        .map(|d| (d.id.clone(), drive_display_name(d).to_string()))
+        .collect();
+    let stacked = build_stacked_30_day_series(&enabled_drives, &snap.per_drive_daily_writes, today);
+    let threshold_gb = snap.settings.alert_threshold_gb;
+
+    let gap_stroke = Stroke::new(1.0, theme.health_amber);
+    let gap_fill = theme.bg_base;
+
+    theme::section_header(
+        ui,
+        theme,
+        "30-Day Host Writes (Stacked)",
+        Some("Click a bar for combined day breakdown"),
+    );
+    ui.add_space(SPACE_XS);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = SPACE_MD;
+        for (idx, drive_series) in stacked.iter().enumerate() {
+            paint_legend_item(
+                ui,
+                theme,
+                &drive_series.label,
+                drive_series_color(theme, idx),
+                None,
+                false,
+            );
+        }
+        paint_legend_item(ui, theme, "Offline gap", gap_fill, Some(gap_stroke), false);
+        if threshold_gb > 0.0 {
+            paint_legend_item(ui, theme, "Alert limit", theme.health_red, None, true);
+        }
+    });
+
+    ui.add_space(SPACE_SM);
+
+    let totals = stacked_daily_totals(&stacked);
+    let data_max_gb = totals
+        .iter()
+        .map(|&b| b as f64 / BYTES_PER_GB)
+        .fold(0.0_f64, f64::max);
+
+    let raw_max = data_max_gb.max(threshold_gb) * 1.15;
+    let y_max = nice_axis_max(raw_max);
+
+    let start = today - Duration::days((CHART_DAYS - 1) as i64);
+    let dates: Vec<NaiveDate> = (0..CHART_DAYS)
+        .map(|offset| start + Duration::days(offset as i64))
+        .collect();
+
+    let mut per_drive_charts: Vec<(String, Vec<Bar>)> = stacked
+        .iter()
+        .map(|s| (s.label.clone(), Vec::with_capacity(CHART_DAYS)))
+        .collect();
+    let mut gap_bars = Vec::new();
+    let mut tooltip_active: Vec<Vec<(String, f64)>> = Vec::with_capacity(CHART_DAYS);
+    let mut tooltip_gaps: Vec<f64> = Vec::with_capacity(CHART_DAYS);
+
+    for (day_idx, &date) in dates.iter().enumerate() {
+        let is_selected = app.selected_day == Some(date);
+        let x = day_idx as f64;
+        let mut base_offset = 0.0_f64;
+        let mut day_gap_gb = 0.0_f64;
+        let mut day_entries = Vec::with_capacity(stacked.len());
+
+        for (drive_idx, drive_series) in stacked.iter().enumerate() {
+            let dw = drive_series.days[day_idx];
+            let active_gb = dw.active_bytes as f64 / BYTES_PER_GB;
+            let gap_gb = dw.gap_bytes as f64 / BYTES_PER_GB;
+            day_gap_gb += gap_gb;
+            day_entries.push((drive_series.label.clone(), active_gb));
+
+            let bar_stroke = if is_selected && active_gb > 0.0 {
+                Stroke::new(1.5, theme.text_primary)
+            } else {
+                Stroke::NONE
+            };
+            per_drive_charts[drive_idx].1.push(
+                Bar::new(x, active_gb)
+                    .base_offset(base_offset)
+                    .width(0.68)
+                    .fill(drive_series_color(theme, drive_idx))
+                    .stroke(bar_stroke),
+            );
+            base_offset += active_gb;
+        }
+
+        if day_gap_gb > 0.0 {
+            gap_bars.push(
+                Bar::new(x, day_gap_gb)
+                    .base_offset(base_offset)
+                    .width(0.68)
+                    .fill(gap_fill)
+                    .stroke(if is_selected {
+                        Stroke::new(1.5, theme.text_primary)
+                    } else {
+                        gap_stroke
+                    }),
+            );
+        }
+
+        tooltip_active.push(day_entries);
+        tooltip_gaps.push(day_gap_gb);
+    }
+
+    let dates_for_axis = dates.clone();
+    let dates_for_tooltip = dates.clone();
+    let chart_height = 210.0;
+    let tick_step = (y_max / 3.0).max(0.5);
+
+    let plot_resp = Plot::new("estus_30d_stacked_writes_plot")
+        .height(chart_height)
+        .allow_drag(false)
+        .allow_zoom(false)
+        .allow_scroll(false)
+        .allow_boxed_zoom(false)
+        .show_background(false)
+        .show_axes([true, true])
+        .show_grid([false, true])
+        .include_x(-0.6)
+        .include_x((CHART_DAYS as f64) - 0.4)
+        .include_y(0.0)
+        .include_y(y_max)
+        .y_grid_spacer(move |_input: GridInput| {
+            (0..=3)
+                .map(|k| GridMark {
+                    value: (k as f64) * tick_step,
+                    step_size: tick_step,
+                })
+                .collect()
+        })
+        .x_axis_formatter(move |mark: GridMark, _range| {
+            let idx = mark.value.round() as isize;
+            if (mark.value - idx as f64).abs() > 0.05 || idx < 0 || idx >= CHART_DAYS as isize {
+                return String::new();
+            }
+            let i = idx as usize;
+            if i + 1 == CHART_DAYS {
+                "Today".to_string()
+            } else if i.is_multiple_of(5) {
+                dates_for_axis[i].format("%m/%d").to_string()
+            } else {
+                String::new()
+            }
+        })
+        .y_axis_formatter(move |mark: GridMark, _range| {
+            if mark.value < 0.0 {
+                String::new()
+            } else if y_max >= 10.0 {
+                format!("{:.0} GB", mark.value)
+            } else {
+                format!("{:.1} GB", mark.value)
+            }
+        })
+        .label_formatter(move |pos: &HoverPosition<'_>| {
+            let x = match pos {
+                HoverPosition::NearDataPoint { position, .. } => position.x,
+                HoverPosition::Elsewhere { position } => position.x,
+            };
+            let idx = x.round() as isize;
+            if idx >= 0 && (idx as usize) < dates_for_tooltip.len() {
+                let i = idx as usize;
+                let entries: Vec<(&str, f64)> = tooltip_active[i]
+                    .iter()
+                    .map(|(label, gb)| (label.as_str(), *gb))
+                    .collect();
+                Some(format_stacked_day_tooltip(
+                    dates_for_tooltip[i],
+                    i + 1 == dates_for_tooltip.len(),
+                    &entries,
+                    tooltip_gaps[i],
+                ))
+            } else {
+                None
+            }
+        })
+        .show(ui, |plot_ui| {
+            for (label, bars) in per_drive_charts {
+                plot_ui.bar_chart(BarChart::new(label, bars));
+            }
+            if !gap_bars.is_empty() {
+                plot_ui.bar_chart(BarChart::new("Offline gap", gap_bars));
+            }
+            if threshold_gb > 0.0 {
+                plot_ui.hline(
+                    HLine::new("Alert limit", threshold_gb)
+                        .color(theme.health_red)
+                        .width(1.0)
+                        .style(LineStyle::Dashed { length: 6.0 }),
+                );
+            }
+        });
+
+    if plot_resp.response.clicked()
+        && let Some(pointer_pos) = plot_resp.response.interact_pointer_pos()
+    {
+        let plot_pos = plot_resp.transform.value_from_position(pointer_pos);
+        let idx = plot_pos.x.round() as isize;
+        if idx >= 0 && (idx as usize) < dates.len() {
+            let date = dates[idx as usize];
+            app.selected_day = Some(date);
+            app.selected_day_detail = crate::db::init_db()
+                .ok()
+                .and_then(|conn| crate::db::day_detail(&conn, None, date).ok());
         }
     }
 }
@@ -1146,6 +1750,131 @@ fn paint_hairline_divider(ui: &mut Ui, theme: &Theme) {
     }
 }
 
+/// Linearly interpolates two colors into a strictly opaque `Color32` (alpha = 255).
+fn lerp_opaque(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 {
+        ((x as f32) + ((y as f32) - (x as f32)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+/// Returns the opaque flat chart fill color for a drive index in the stacked `"All Drives"` chart.
+/// First drive is `theme.accent` (amber); second drive is muted light grey derived from
+/// `theme.text_secondary`/`theme.border_strong`; additional drives use restrained muted tones.
+pub fn drive_series_color(theme: &Theme, index: usize) -> Color32 {
+    match index % 5 {
+        0 => theme.accent,
+        1 => lerp_opaque(theme.text_secondary, theme.border_strong, 0.25),
+        2 => lerp_opaque(theme.border_strong, theme.text_secondary, 0.20),
+        3 => lerp_opaque(theme.accent, theme.text_secondary, 0.48),
+        _ => lerp_opaque(theme.health_green_fill, theme.text_secondary, 0.35),
+    }
+}
+
+/// Returns the honest write-source subtitle for a single selected drive.
+pub fn single_drive_write_source_subtitle(write_source: WriteSource, drive_name: &str) -> String {
+    match write_source {
+        WriteSource::Etw => format!("Measured file writes to {drive_name} (ETW)"),
+        WriteSource::Sysinfo => {
+            "Relative I/O activity (sysinfo fallback — run as Administrator for ETW)".to_string()
+        }
+    }
+}
+
+/// Formats an attribution coverage ratio (`0.0..=2.0`) as a percentage string or `"N/A"`.
+pub fn format_coverage(ratio: Option<f64>) -> String {
+    match ratio {
+        Some(r) if r.is_finite() && r >= 0.0 => format!("{:.0}%", (r * 100.0).clamp(0.0, 200.0)),
+        _ => "N/A".to_string(),
+    }
+}
+
+/// Formats the compact secondary combined total summary line shown below the Per-Drive Overview table.
+pub fn format_combined_summary(
+    drive_count: usize,
+    total_written_bytes: u64,
+    today_written_bytes: u64,
+) -> String {
+    let drive_word = if drive_count == 1 { "drive" } else { "drives" };
+    format!(
+        "Combined across {drive_count} {drive_word}: {} total · {} today",
+        format_bytes(total_written_bytes),
+        format_bytes(today_written_bytes)
+    )
+}
+
+/// One drive's contiguous 30-day write series for the stacked `"All Drives"` chart.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StackedDriveSeries {
+    pub drive_id: String,
+    pub label: String,
+    pub days: Vec<DailyWrites>,
+}
+
+/// Builds per-drive contiguous 30-day series ending on `today`, preserving `enabled_drives` order.
+pub fn build_stacked_30_day_series(
+    enabled_drives: &[(String, String)],
+    per_drive_daily: &HashMap<String, Vec<DailyWrites>>,
+    today: NaiveDate,
+) -> Vec<StackedDriveSeries> {
+    enabled_drives
+        .iter()
+        .map(|(drive_id, label)| {
+            let daily = per_drive_daily
+                .get(drive_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            StackedDriveSeries {
+                drive_id: drive_id.clone(),
+                label: label.clone(),
+                days: build_30_day_series(daily, today),
+            }
+        })
+        .collect()
+}
+
+/// Computes the combined total bytes (active + gap) per day across all stacked drive series.
+pub fn stacked_daily_totals(series: &[StackedDriveSeries]) -> Vec<u64> {
+    let len = series.first().map(|s| s.days.len()).unwrap_or(0);
+    let mut totals = vec![0u64; len];
+    for drive in series {
+        for (i, dw) in drive.days.iter().enumerate().take(len) {
+            totals[i] = totals[i].saturating_add(dw.total_bytes());
+        }
+    }
+    totals
+}
+
+/// Formats the hover tooltip for a day in the stacked `"All Drives"` 30-day chart.
+pub fn format_stacked_day_tooltip(
+    date: NaiveDate,
+    is_today: bool,
+    drive_entries: &[(&str, f64)],
+    gap_gb: f64,
+) -> String {
+    let header = if is_today {
+        format!("Today ({})", date.format("%Y-%m-%d"))
+    } else {
+        date.format("%Y-%m-%d").to_string()
+    };
+    let mut lines = Vec::with_capacity(drive_entries.len() + 4);
+    lines.push(header);
+    let mut active_total = 0.0_f64;
+    for &(label, gb) in drive_entries {
+        active_total += gb;
+        lines.push(format!("{label}: {gb:.2} GB"));
+    }
+    if gap_gb > 0.0 {
+        lines.push(format!("Offline gap: {gap_gb:.2} GB"));
+    }
+    lines.push(format!("Total: {:.2} GB", active_total + gap_gb));
+    lines.push("(Click for detail)".to_string());
+    lines.join("\n")
+}
+
 /// Builds a contiguous 30-day series ending on `today`, filling missing dates with zero writes.
 pub fn build_30_day_series(daily_writes: &[DailyWrites], today: NaiveDate) -> Vec<DailyWrites> {
     let by_date: HashMap<NaiveDate, DailyWrites> =
@@ -1223,5 +1952,139 @@ mod tests {
         assert_eq!(nice_axis_max(42.0), 50.0);
         assert_eq!(nice_axis_max(85.0), 100.0);
         assert_eq!(nice_axis_max(135.0), 200.0);
+    }
+
+    #[test]
+    fn test_drive_series_color_opaque_and_distinct() {
+        let dark = Theme::dark();
+        let c0 = drive_series_color(&dark, 0);
+        let c1 = drive_series_color(&dark, 1);
+        let c2 = drive_series_color(&dark, 2);
+        let c3 = drive_series_color(&dark, 3);
+        let c4 = drive_series_color(&dark, 4);
+
+        assert_eq!(c0, dark.accent);
+        for c in [c0, c1, c2, c3, c4] {
+            assert_eq!(c.a(), 255);
+        }
+        assert_ne!(c0, c1);
+        assert_ne!(c1, c2);
+        assert_ne!(c0, c2);
+        assert_ne!(c2, c3);
+        assert_ne!(c3, c4);
+        assert_eq!(drive_series_color(&dark, 5), c0);
+
+        let light = Theme::light();
+        assert_eq!(drive_series_color(&light, 0), light.accent);
+        assert_eq!(drive_series_color(&light, 1).a(), 255);
+        assert_ne!(
+            drive_series_color(&light, 0),
+            drive_series_color(&light, 1)
+        );
+    }
+
+    #[test]
+    fn test_single_drive_write_source_subtitle() {
+        assert_eq!(
+            single_drive_write_source_subtitle(WriteSource::Etw, "OS Drive"),
+            "Measured file writes to OS Drive (ETW)"
+        );
+        assert_eq!(
+            single_drive_write_source_subtitle(WriteSource::Sysinfo, "OS Drive"),
+            "Relative I/O activity (sysinfo fallback — run as Administrator for ETW)"
+        );
+    }
+
+    #[test]
+    fn test_format_coverage() {
+        assert_eq!(format_coverage(None), "N/A");
+        assert_eq!(format_coverage(Some(f64::NAN)), "N/A");
+        assert_eq!(format_coverage(Some(-0.1)), "N/A");
+        assert_eq!(format_coverage(Some(0.0)), "0%");
+        assert_eq!(format_coverage(Some(0.842)), "84%");
+        assert_eq!(format_coverage(Some(1.0)), "100%");
+        assert_eq!(format_coverage(Some(2.5)), "200%");
+    }
+
+    #[test]
+    fn test_format_combined_summary() {
+        assert_eq!(
+            format_combined_summary(1, 1_500_000_000_000, 12_300_000_000),
+            "Combined across 1 drive: 1.5 TB total · 12.3 GB today"
+        );
+        assert_eq!(
+            format_combined_summary(2, 18_400_000_000_000, 42_100_000_000),
+            "Combined across 2 drives: 18.4 TB total · 42.1 GB today"
+        );
+    }
+
+    #[test]
+    fn test_build_stacked_30_day_series_and_totals() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+        let yesterday = today - Duration::days(1);
+        let drives = vec![
+            ("d1".to_string(), "OS Drive".to_string()),
+            ("d2".to_string(), "Games NVMe".to_string()),
+        ];
+        let mut per_drive = HashMap::new();
+        per_drive.insert(
+            "d1".to_string(),
+            vec![
+                DailyWrites {
+                    date: yesterday,
+                    active_bytes: 10_000_000_000,
+                    gap_bytes: 2_000_000_000,
+                },
+                DailyWrites {
+                    date: today,
+                    active_bytes: 25_000_000_000,
+                    gap_bytes: 0,
+                },
+            ],
+        );
+        per_drive.insert(
+            "d2".to_string(),
+            vec![DailyWrites {
+                date: today,
+                active_bytes: 15_000_000_000,
+                gap_bytes: 3_000_000_000,
+            }],
+        );
+
+        let stacked = build_stacked_30_day_series(&drives, &per_drive, today);
+        assert_eq!(stacked.len(), 2);
+        assert_eq!(stacked[0].drive_id, "d1");
+        assert_eq!(stacked[0].label, "OS Drive");
+        assert_eq!(stacked[0].days.len(), 30);
+        assert_eq!(stacked[1].drive_id, "d2");
+        assert_eq!(stacked[1].label, "Games NVMe");
+        assert_eq!(stacked[1].days.len(), 30);
+
+        let totals = stacked_daily_totals(&stacked);
+        assert_eq!(totals.len(), 30);
+        assert_eq!(totals[0], 0);
+        assert_eq!(totals[28], 12_000_000_000);
+        assert_eq!(totals[29], 43_000_000_000);
+    }
+
+    #[test]
+    fn test_format_stacked_day_tooltip() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+        let tip = format_stacked_day_tooltip(
+            day,
+            true,
+            &[("OS Drive", 25.0), ("Games NVMe", 15.0)],
+            3.5,
+        );
+        assert_eq!(
+            tip,
+            "Today (2026-12-26)\nOS Drive: 25.00 GB\nGames NVMe: 15.00 GB\nOffline gap: 3.50 GB\nTotal: 43.50 GB\n(Click for detail)"
+        );
+
+        let prev_tip = format_stacked_day_tooltip(day, false, &[("OS Drive", 10.5)], 0.0);
+        assert_eq!(
+            prev_tip,
+            "2026-12-26\nOS Drive: 10.50 GB\nTotal: 10.50 GB\n(Click for detail)"
+        );
     }
 }

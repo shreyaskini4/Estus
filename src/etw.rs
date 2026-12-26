@@ -8,7 +8,7 @@
 //! All aggregation happens strictly in memory and is flushed periodically (every 30–60 seconds)
 //! to SQLite via [`EtwTracker::flush_to_db`]. Never writes per-event to disk.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -20,6 +20,7 @@ use rusqlite::Connection;
 
 use crate::logger;
 use crate::process_util::create_no_window_command;
+use crate::smart::DriveInfo;
 
 /// Named ETW session used by Estus.
 pub const ETW_SESSION_NAME: &str = "EstusTrace";
@@ -54,6 +55,10 @@ pub const MAX_FOLDER_DEPTH: usize = 3;
 
 /// Maximum number of folders persisted per day.
 pub const MAX_FOLDERS_PER_DAY: usize = 200;
+
+/// Win32 `GetDriveTypeW` return value for local fixed disks.
+#[cfg(windows)]
+const DRIVE_FIXED: u32 = 3;
 
 /// Hard upper bounds on in-memory caches so memory stays small and predictable.
 const MAX_FILE_HANDLE_CACHE: usize = 16_384;
@@ -229,6 +234,126 @@ fn ensure_trailing_backslash(s: &str) -> String {
     }
 }
 
+fn extract_harddisk_volume_prefix(path: &str) -> Option<&str> {
+    const PREFIX: &str = "\\Device\\HarddiskVolume";
+    let rest = strip_prefix_ascii_ci(path, PREFIX)?;
+    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 {
+        return None;
+    }
+    let after_digits = &rest[digit_len..];
+    if !after_digits.is_empty() && !after_digits.starts_with('\\') {
+        return None;
+    }
+    Some(&path[..PREFIX.len() + digit_len])
+}
+
+/// Returns `true` iff `raw` refers to a file or directory on a local fixed volume
+/// (`\Device\HarddiskVolumeN` listed in `fixed_volumes`).
+///
+/// Strictly excludes `\Device\NamedPipe`, `\Device\Mailslot`, `\Device\Mup`,
+/// `\Device\LanmanRedirector`, other non-disk devices, and removable volumes.
+pub fn is_local_fixed_volume_path(raw: &str, fixed_volumes: &HashSet<String>) -> bool {
+    let trimmed = raw.trim().replace('/', "\\");
+    if trimmed.is_empty() || fixed_volumes.is_empty() {
+        return false;
+    }
+
+    for excluded in [
+        "\\Device\\NamedPipe",
+        "\\Device\\Mailslot",
+        "\\Device\\Mup",
+        "\\Device\\LanmanRedirector",
+    ] {
+        if let Some(after) = strip_prefix_ascii_ci(&trimmed, excluded)
+            && (after.is_empty() || after.starts_with('\\'))
+        {
+            return false;
+        }
+    }
+
+    let Some(prefix) = extract_harddisk_volume_prefix(&trimmed) else {
+        return false;
+    };
+
+    fixed_volumes
+        .iter()
+        .any(|v| v.trim_end_matches('\\').eq_ignore_ascii_case(prefix))
+}
+
+/// Maps a raw kernel device path (e.g. `\Device\HarddiskVolume3\dir\file.bin`)
+/// to its physical `drive_id` (or `"multiple"` for spanned volumes) using a
+/// case-insensitive, boundary-safe match against `vol_to_drive`.
+pub fn map_device_path_to_drive(
+    raw: &str,
+    vol_to_drive: &HashMap<String, String>,
+) -> Option<String> {
+    let trimmed = raw.trim().replace('/', "\\");
+    if trimmed.is_empty() || vol_to_drive.is_empty() {
+        return None;
+    }
+    find_volume_match(&trimmed, vol_to_drive).map(|(_, drive_id)| drive_id.to_string())
+}
+
+/// Returns `true` for Windows system backing files whose writes should be attributed to `"System"`.
+fn is_system_backing_file(raw_path: &str) -> bool {
+    let filename = raw_path
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("");
+    filename.eq_ignore_ascii_case("pagefile.sys")
+        || filename.eq_ignore_ascii_case("hiberfil.sys")
+        || filename.eq_ignore_ascii_case("swapfile.sys")
+}
+
+/// Attributes writes to system backing files (`pagefile.sys`, `hiberfil.sys`, `swapfile.sys`)
+/// to process name `"System"`; otherwise returns `proc_name` unchanged.
+pub fn classify_process_name(raw_path: &str, proc_name: String) -> String {
+    if is_system_backing_file(raw_path) {
+        String::from("System")
+    } else {
+        proc_name
+    }
+}
+
+/// Normalizes a disk serial number for robust matching against `smartctl` metadata:
+/// trims whitespace, removes spaces and hyphens, and lowercases.
+fn normalize_serial(s: &str) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Matches a disk serial number from `IOCTL_STORAGE_QUERY_PROPERTY` to a `DriveInfo.id`.
+fn match_serial_to_drive_id(disk_serial: &str, drives: &[DriveInfo]) -> Option<String> {
+    let norm_disk = normalize_serial(disk_serial);
+    if norm_disk.is_empty() {
+        return None;
+    }
+
+    for drive in drives {
+        let norm_serial = normalize_serial(&drive.serial);
+        if !norm_serial.is_empty() && norm_serial == norm_disk {
+            return Some(drive.id.clone());
+        }
+    }
+
+    // Fallback: match against DriveInfo.id prefix if serial field was empty or formatted differently.
+    if norm_disk.len() >= 4 {
+        for drive in drives {
+            let norm_id = normalize_serial(&drive.id);
+            if norm_id.starts_with(&norm_disk) {
+                return Some(drive.id.clone());
+            }
+        }
+    }
+
+    None
+}
+
 /// Returns the top `n` folders sorted descending by bytes written (tie-broken ascending by path).
 pub fn top_n_folders(entries: &[(String, u64)], n: usize) -> Vec<(String, u64)> {
     if n == 0 || entries.is_empty() {
@@ -240,6 +365,33 @@ pub fn top_n_folders(entries: &[(String, u64)], n: usize) -> Vec<(String, u64)> 
     sorted
 }
 
+#[cfg(windows)]
+fn query_dos_device_path(drive_label: &str, buf: &mut [u16]) -> Option<String> {
+    let wide_name: Vec<u16> = drive_label.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide_name` is null-terminated UTF-16 and `buf` has valid writable length `buf.len()`.
+    let len = unsafe { QueryDosDeviceW(wide_name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 {
+        return None;
+    }
+    // `QueryDosDeviceW` returns a multi-string; the first null-terminated entry is the primary target.
+    let slice = &buf[..(len as usize).min(buf.len())];
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let target = String::from_utf16_lossy(&slice[..end]);
+    if target.is_empty() {
+        None
+    } else {
+        Some(target)
+    }
+}
+
+#[cfg(windows)]
+fn is_fixed_drive_letter(letter: u8) -> bool {
+    let root = format!("{}:\\", letter as char);
+    let wide_root: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide_root` is null-terminated UTF-16.
+    unsafe { GetDriveTypeW(wide_root.as_ptr()) == DRIVE_FIXED }
+}
+
 /// Builds a map from NT device paths (e.g. `\Device\HarddiskVolume3`) to DOS drive roots (`C:\`)
 /// using Win32 `QueryDosDeviceW`.
 #[cfg(windows)]
@@ -249,25 +401,7 @@ pub fn build_volume_map() -> HashMap<String, String> {
 
     for letter in b'A'..=b'Z' {
         let drive_label = format!("{}:", letter as char);
-        let wide_name: Vec<u16> = drive_label.encode_utf16().chain(std::iter::once(0)).collect();
-
-        // SAFETY: `wide_name` is null-terminated UTF-16 and `buf` has valid writable length `buf.len()`.
-        let len = unsafe {
-            QueryDosDeviceW(
-                wide_name.as_ptr(),
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-            )
-        };
-        if len == 0 {
-            continue;
-        }
-
-        // `QueryDosDeviceW` returns a multi-string; the first null-terminated entry is the primary target.
-        let slice = &buf[..(len as usize).min(buf.len())];
-        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-        let target = String::from_utf16_lossy(&slice[..end]);
-        if !target.is_empty() {
+        if let Some(target) = query_dos_device_path(&drive_label, &mut buf) {
             map.insert(target, format!("{}\\", drive_label));
         }
     }
@@ -277,6 +411,285 @@ pub fn build_volume_map() -> HashMap<String, String> {
 
 #[cfg(not(windows))]
 pub fn build_volume_map() -> HashMap<String, String> {
+    HashMap::new()
+}
+
+/// Returns the set of NT volume device prefixes (e.g. `\Device\HarddiskVolume3`) corresponding
+/// to local fixed disks (`GetDriveTypeW == DRIVE_FIXED`).
+#[cfg(windows)]
+pub fn build_fixed_volume_set() -> HashSet<String> {
+    let mut set = HashSet::new();
+    let mut buf = vec![0u16; 1024];
+
+    for letter in b'A'..=b'Z' {
+        if !is_fixed_drive_letter(letter) {
+            continue;
+        }
+        let drive_label = format!("{}:", letter as char);
+        if let Some(target) = query_dos_device_path(&drive_label, &mut buf) {
+            set.insert(target);
+        }
+    }
+
+    set
+}
+
+#[cfg(not(windows))]
+pub fn build_fixed_volume_set() -> HashSet<String> {
+    HashSet::new()
+}
+
+#[cfg(windows)]
+fn open_device_metadata_handle(path: &str) -> Option<*mut std::ffi::c_void> {
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    let invalid = -1isize as *mut std::ffi::c_void;
+
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is null-terminated UTF-16. `dw_desired_access = 0` performs metadata-only queries.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == invalid {
+        None
+    } else {
+        Some(handle)
+    }
+}
+
+/// Queries the physical disk number(s) backing a fixed drive letter (e.g. `\\.\C:`)
+/// via `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` (`0x0056_0000`).
+#[cfg(windows)]
+fn query_volume_disk_numbers(letter: u8) -> Option<Vec<u32>> {
+    const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+    const ERROR_MORE_DATA: u32 = 234;
+    const HEADER_SIZE: usize = 8; // DWORD NumberOfDiskExtents + 4 bytes padding for LARGE_INTEGER alignment
+    const EXTENT_SIZE: usize = 24; // DWORD DiskNumber + 4 pad + i64 StartingOffset + i64 ExtentLength
+
+    let device_path = format!("\\\\.\\{}:", letter as char);
+    let handle = open_device_metadata_handle(&device_path)?;
+
+    let mut buf = vec![0u64; 128]; // 1024 bytes, 8-byte aligned
+    let mut bytes_returned: u32 = 0;
+
+    // SAFETY: `handle` is valid, `buf` is 8-byte aligned and writable for `buf.len() * 8` bytes.
+    let mut ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            std::ptr::null(),
+            0,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            (buf.len() * 8) as u32,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+
+    if ok == 0 && unsafe { GetLastError() } == ERROR_MORE_DATA {
+        let first_word = (buf[0] & 0xFFFF_FFFF) as usize;
+        let needed_bytes = HEADER_SIZE.saturating_add(first_word.saturating_mul(EXTENT_SIZE)).min(65_536);
+        let needed_u64s = needed_bytes.div_ceil(8).max(128);
+        buf.resize(needed_u64s, 0);
+        bytes_returned = 0;
+        // SAFETY: `buf` is resized and 8-byte aligned.
+        ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                std::ptr::null(),
+                0,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                (buf.len() * 8) as u32,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+    }
+
+    // SAFETY: Always close the handle returned by `CreateFileW`.
+    unsafe {
+        CloseHandle(handle);
+    }
+
+    if ok == 0 {
+        return None;
+    }
+
+    let returned = bytes_returned as usize;
+    if returned < HEADER_SIZE {
+        return None;
+    }
+
+    // SAFETY: `buf` is alive for `returned` bytes within `buf.len() * 8`.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(buf.as_ptr() as *const u8, returned.min(buf.len() * 8))
+    };
+    let num_extents = u32::from_ne_bytes(bytes[0..4].try_into().ok()?) as usize;
+    let mut disks = Vec::new();
+    for i in 0..num_extents {
+        let offset = HEADER_SIZE + i * EXTENT_SIZE;
+        if offset + 4 > bytes.len() {
+            break;
+        }
+        let disk_num = u32::from_ne_bytes(bytes[offset..offset + 4].try_into().ok()?);
+        disks.push(disk_num);
+    }
+    Some(disks)
+}
+
+/// Queries a physical drive's serial number (`\\.\PhysicalDrive{N}`)
+/// via `IOCTL_STORAGE_QUERY_PROPERTY` (`0x002D_1400`, `StorageDeviceProperty`).
+#[cfg(windows)]
+fn query_physical_drive_serial(disk_number: u32) -> Option<String> {
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    const STORAGE_DEVICE_PROPERTY: u32 = 0;
+    const PROPERTY_STANDARD_QUERY: u32 = 0;
+    const SERIAL_OFFSET_POS: usize = 24;
+
+    #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32,
+        query_type: u32,
+        additional_parameters: [u8; 4],
+    }
+
+    let path = format!("\\\\.\\PhysicalDrive{disk_number}");
+    let handle = open_device_metadata_handle(&path)?;
+
+    let query = StoragePropertyQuery {
+        property_id: STORAGE_DEVICE_PROPERTY,
+        query_type: PROPERTY_STANDARD_QUERY,
+        additional_parameters: [0; 4],
+    };
+    let mut out_buf = vec![0u8; 4096];
+    let mut bytes_returned: u32 = 0;
+
+    // SAFETY: `handle` is valid, `query` is initialized `#[repr(C)]`, `out_buf` is writable.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&query as *const StoragePropertyQuery) as *const std::ffi::c_void,
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            out_buf.as_mut_ptr() as *mut std::ffi::c_void,
+            out_buf.len() as u32,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+
+    // SAFETY: Always close the handle returned by `CreateFileW`.
+    unsafe {
+        CloseHandle(handle);
+    }
+
+    if ok == 0 {
+        return None;
+    }
+
+    let len = (bytes_returned as usize).min(out_buf.len());
+    if len < SERIAL_OFFSET_POS + 4 {
+        return None;
+    }
+
+    let serial_offset = u32::from_ne_bytes(
+        out_buf[SERIAL_OFFSET_POS..SERIAL_OFFSET_POS + 4]
+            .try_into()
+            .ok()?,
+    ) as usize;
+    if serial_offset == 0 || serial_offset >= len {
+        return None;
+    }
+
+    let slice = &out_buf[serial_offset..len];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    let serial = String::from_utf8_lossy(&slice[..end]).trim().to_string();
+    if serial.is_empty() {
+        None
+    } else {
+        Some(serial)
+    }
+}
+
+/// Builds a map from normalized fixed-volume NT prefixes (e.g. `\Device\HarddiskVolume3`)
+/// to `smartctl` `DriveInfo.id` (or `"multiple"` if the volume spans multiple physical disks).
+///
+/// Volumes whose physical disk does not match any entry in `drives` are left unmapped.
+#[cfg(windows)]
+pub fn build_volume_to_drive_map(drives: &[DriveInfo]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if drives.is_empty() {
+        return map;
+    }
+
+    let mut dos_buf = vec![0u16; 1024];
+    let mut serial_cache: HashMap<u32, Option<String>> = HashMap::new();
+
+    for letter in b'A'..=b'Z' {
+        if !is_fixed_drive_letter(letter) {
+            continue;
+        }
+        let drive_label = format!("{}:", letter as char);
+        let Some(nt_volume) = query_dos_device_path(&drive_label, &mut dos_buf) else {
+            continue;
+        };
+        let Some(disks) = query_volume_disk_numbers(letter) else {
+            logger::log_warn(&format!(
+                "Could not query disk extents for fixed volume {drive_label} ({nt_volume})"
+            ));
+            continue;
+        };
+
+        let unique_disks: HashSet<u32> = disks.into_iter().collect();
+        if unique_disks.is_empty() {
+            continue;
+        }
+
+        if unique_disks.len() > 1 {
+            logger::log_info(&format!(
+                "Mapped multi-disk volume {drive_label} ({nt_volume}) -> 'multiple' (disks: {unique_disks:?})"
+            ));
+            map.insert(nt_volume, String::from("multiple"));
+            continue;
+        }
+
+        let Some(&disk_num) = unique_disks.iter().next() else {
+            continue;
+        };
+        let serial_opt = serial_cache
+            .entry(disk_num)
+            .or_insert_with(|| query_physical_drive_serial(disk_num));
+
+        if let Some(serial) = serial_opt.as_deref()
+            && let Some(drive_id) = match_serial_to_drive_id(serial, drives)
+        {
+            logger::log_info(&format!(
+                "Mapped fixed volume {drive_label} ({nt_volume}) -> PhysicalDrive{disk_num} -> drive '{drive_id}'"
+            ));
+            map.insert(nt_volume, drive_id);
+        } else {
+            logger::log_warn(&format!(
+                "Unmapped fixed volume {drive_label} ({nt_volume}) on PhysicalDrive{disk_num} (serial: {:?})",
+                serial_opt
+            ));
+        }
+    }
+
+    map
+}
+
+#[cfg(not(windows))]
+pub fn build_volume_to_drive_map(_drives: &[DriveInfo]) -> HashMap<String, String> {
     HashMap::new()
 }
 
@@ -357,20 +770,32 @@ fn query_process_image_name(_pid: u32) -> Option<String> {
 /// Shared in-memory aggregator updated by the ETW callback thread and drained by `flush_to_db`.
 pub type WindowCulprits = (Option<(String, u64)>, Option<(String, u64)>);
 type FlushedBatch = (
-    HashMap<i64, Vec<(String, u64)>>,
-    HashMap<NaiveDate, Vec<(String, u64)>>,
+    HashMap<(String, i64), Vec<(String, u64)>>,
+    HashMap<(String, NaiveDate), Vec<(String, u64)>>,
 );
+
+#[derive(Debug, Clone)]
+struct HandleEntry {
+    volume_prefix: String,
+    folder_path: String,
+    drive_id: Option<String>,
+    is_system_file: bool,
+}
 
 struct EtwAggregator {
     volume_map: HashMap<String, String>,
-    /// `FileObject` pointer -> normalized folder path.
-    file_objects: HashMap<u64, String>,
-    /// `FileKey` pointer -> normalized folder path.
-    file_keys: HashMap<u64, String>,
-    /// Pending hourly process writes: `(hour_ts_utc, process_name) -> bytes`.
-    pending_process_writes: HashMap<(i64, String), u64>,
-    /// Pending daily folder writes: `(local_day, folder_path) -> bytes`.
-    pending_folder_writes: HashMap<(NaiveDate, String), u64>,
+    fixed_volumes: HashSet<String>,
+    vol_to_drive: HashMap<String, String>,
+    /// `FileObject` pointer -> filtered local fixed-volume handle entry.
+    file_objects: HashMap<u64, HandleEntry>,
+    /// `FileKey` pointer -> filtered local fixed-volume handle entry.
+    file_keys: HashMap<u64, HandleEntry>,
+    /// Pending hourly process writes: `(drive_id, hour_ts_utc, process_name) -> bytes`.
+    pending_process_writes: HashMap<(String, i64, String), u64>,
+    /// Pending daily folder writes: `(drive_id, local_day, folder_path) -> bytes`.
+    pending_folder_writes: HashMap<(String, NaiveDate, String), u64>,
+    /// Cumulative bytes written per `(pid, drive_id)` for live accuracy verification.
+    pid_drive_bytes: HashMap<(u32, String), u64>,
     /// Recent window counters for spike alert culprit attribution.
     window_process_writes: HashMap<String, u64>,
     window_folder_writes: HashMap<String, u64>,
@@ -380,13 +805,20 @@ struct EtwAggregator {
 }
 
 impl EtwAggregator {
-    fn new(volume_map: HashMap<String, String>) -> Self {
+    fn new(
+        volume_map: HashMap<String, String>,
+        fixed_volumes: HashSet<String>,
+        vol_to_drive: HashMap<String, String>,
+    ) -> Self {
         Self {
             volume_map,
+            fixed_volumes,
+            vol_to_drive,
             file_objects: HashMap::new(),
             file_keys: HashMap::new(),
             pending_process_writes: HashMap::new(),
             pending_folder_writes: HashMap::new(),
+            pid_drive_bytes: HashMap::new(),
             window_process_writes: HashMap::new(),
             window_folder_writes: HashMap::new(),
             last_window_culprits: (None, None),
@@ -394,23 +826,67 @@ impl EtwAggregator {
         }
     }
 
+    fn update_mapping(
+        &mut self,
+        volume_map: HashMap<String, String>,
+        fixed_volumes: HashSet<String>,
+        vol_to_drive: HashMap<String, String>,
+    ) {
+        self.volume_map = volume_map;
+        self.fixed_volumes = fixed_volumes;
+        self.vol_to_drive = vol_to_drive;
+
+        let fixed = &self.fixed_volumes;
+        let v2d = &self.vol_to_drive;
+        self.file_objects.retain(|_, entry| {
+            if !is_local_fixed_volume_path(&entry.volume_prefix, fixed) {
+                return false;
+            }
+            entry.drive_id = map_device_path_to_drive(&entry.volume_prefix, v2d);
+            true
+        });
+        self.file_keys.retain(|_, entry| {
+            if !is_local_fixed_volume_path(&entry.volume_prefix, fixed) {
+                return false;
+            }
+            entry.drive_id = map_device_path_to_drive(&entry.volume_prefix, v2d);
+            true
+        });
+    }
+
     fn record_path_mapping(&mut self, file_object: u64, file_key: u64, raw_path: &str) {
         if raw_path.is_empty() {
             return;
         }
-        let normalized = normalize_device_path(raw_path, &self.volume_map);
+        if !is_local_fixed_volume_path(raw_path, &self.fixed_volumes) {
+            self.remove_file_object(file_object);
+            self.remove_file_key(file_key);
+            return;
+        }
+
+        let trimmed = raw_path.trim().replace('/', "\\");
+        let Some(volume_prefix) = extract_harddisk_volume_prefix(&trimmed).map(str::to_string)
+        else {
+            return;
+        };
+        let entry = HandleEntry {
+            drive_id: map_device_path_to_drive(&volume_prefix, &self.vol_to_drive),
+            folder_path: normalize_device_path(raw_path, &self.volume_map),
+            is_system_file: is_system_backing_file(raw_path),
+            volume_prefix,
+        };
 
         if file_object != 0 {
             if self.file_objects.len() >= MAX_FILE_HANDLE_CACHE {
                 self.file_objects.clear();
             }
-            self.file_objects.insert(file_object, normalized.clone());
+            self.file_objects.insert(file_object, entry.clone());
         }
         if file_key != 0 {
             if self.file_keys.len() >= MAX_FILE_HANDLE_CACHE {
                 self.file_keys.clear();
             }
-            self.file_keys.insert(file_key, normalized);
+            self.file_keys.insert(file_key, entry);
         }
     }
 
@@ -431,56 +907,77 @@ impl EtwAggregator {
             return;
         }
 
-        let proc_name = self.process_cache.resolve(pid);
+        // Strict disk-only filtering: require a handle mapped to a local fixed volume.
+        let Some(entry) = self
+            .file_objects
+            .get(&file_object)
+            .or_else(|| self.file_keys.get(&file_key))
+            .cloned()
+        else {
+            return;
+        };
+
+        let Some(drive_id) = entry.drive_id else {
+            return;
+        };
+
+        let resolved_proc = self.process_cache.resolve(pid);
+        let proc_name = if entry.is_system_file {
+            classify_process_name("pagefile.sys", resolved_proc)
+        } else {
+            resolved_proc
+        };
+
         let now_utc = Utc::now();
         let hour_ts = now_utc.timestamp().div_euclid(3600) * 3600;
         let local_day = now_utc.with_timezone(&Local).date_naive();
 
-        *self
+        let pid_counter = self
+            .pid_drive_bytes
+            .entry((pid, drive_id.clone()))
+            .or_insert(0);
+        *pid_counter = pid_counter.saturating_add(bytes);
+
+        let proc_counter = self
             .pending_process_writes
-            .entry((hour_ts, proc_name.clone()))
-            .or_insert(0) = self
-            .pending_process_writes
-            .get(&(hour_ts, proc_name.clone()))
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(bytes);
+            .entry((drive_id.clone(), hour_ts, proc_name.clone()))
+            .or_insert(0);
+        *proc_counter = proc_counter.saturating_add(bytes);
 
-        *self.window_process_writes.entry(proc_name).or_insert(0) += bytes;
+        let win_proc = self.window_process_writes.entry(proc_name).or_insert(0);
+        *win_proc = win_proc.saturating_add(bytes);
 
-        let folder = self
-            .file_objects
-            .get(&file_object)
-            .or_else(|| self.file_keys.get(&file_key))
-            .cloned();
+        let folder_counter = self
+            .pending_folder_writes
+            .entry((drive_id, local_day, entry.folder_path.clone()))
+            .or_insert(0);
+        *folder_counter = folder_counter.saturating_add(bytes);
 
-        if let Some(folder_path) = folder {
-            *self
-                .pending_folder_writes
-                .entry((local_day, folder_path.clone()))
-                .or_insert(0) = self
-                .pending_folder_writes
-                .get(&(local_day, folder_path.clone()))
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(bytes);
-
-            *self.window_folder_writes.entry(folder_path).or_insert(0) += bytes;
-        }
+        let win_folder = self
+            .window_folder_writes
+            .entry(entry.folder_path)
+            .or_insert(0);
+        *win_folder = win_folder.saturating_add(bytes);
     }
 
     fn drain_for_flush(&mut self) -> FlushedBatch {
-        let mut by_hour: HashMap<i64, Vec<(String, u64)>> = HashMap::new();
-        for ((hour_ts, proc_name), bytes) in self.pending_process_writes.drain() {
+        let mut by_drive_hour: HashMap<(String, i64), Vec<(String, u64)>> = HashMap::new();
+        for ((drive_id, hour_ts, proc_name), bytes) in self.pending_process_writes.drain() {
             if bytes > 0 {
-                by_hour.entry(hour_ts).or_default().push((proc_name, bytes));
+                by_drive_hour
+                    .entry((drive_id, hour_ts))
+                    .or_default()
+                    .push((proc_name, bytes));
             }
         }
 
-        let mut by_day: HashMap<NaiveDate, Vec<(String, u64)>> = HashMap::new();
-        for ((day, folder), bytes) in self.pending_folder_writes.drain() {
+        let mut by_drive_day: HashMap<(String, NaiveDate), Vec<(String, u64)>> = HashMap::new();
+        for ((drive_id, day, folder), bytes) in self.pending_folder_writes.drain() {
             if bytes > 0 {
-                by_day.entry(day).or_default().push((folder, bytes));
+                by_drive_day
+                    .entry((drive_id, day))
+                    .or_default()
+                    .push((folder, bytes));
             }
         }
 
@@ -500,7 +997,7 @@ impl EtwAggregator {
         self.window_process_writes.clear();
         self.window_folder_writes.clear();
 
-        (by_hour, by_day)
+        (by_drive_hour, by_drive_day)
     }
 
     fn snapshot_window_culprits(&self) -> WindowCulprits {
@@ -546,6 +1043,66 @@ pub fn stop_stale_session() {
 #[cfg(not(windows))]
 pub fn stop_stale_session() {}
 
+/// Returns `true` if `logman query -ets` currently lists the `"EstusTrace"` ETW session.
+#[cfg(windows)]
+pub fn is_session_listed_in_logman() -> bool {
+    let Ok(out) = create_no_window_command("logman")
+        .args(["query", "-ets"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout
+        .lines()
+        .any(|line| line.to_ascii_lowercase().contains(&ETW_SESSION_NAME.to_ascii_lowercase()))
+}
+
+#[cfg(not(windows))]
+pub fn is_session_listed_in_logman() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn format_etw_start_error(err: &ferrisetw::trace::TraceError) -> String {
+    use ferrisetw::native::EvntraceNativeError;
+    use ferrisetw::trace::TraceError;
+
+    let (win32_code, detail) = match err {
+        TraceError::InvalidTraceName => (
+            None,
+            format!("invalid session name '{ETW_SESSION_NAME}'"),
+        ),
+        TraceError::EtwNativeError(EvntraceNativeError::InvalidHandle) => {
+            (None, String::from("invalid trace handle"))
+        }
+        TraceError::EtwNativeError(EvntraceNativeError::AlreadyExist) => (
+            Some(183),
+            format!(
+                "session '{ETW_SESSION_NAME}' already exists (Win32 error 183 / ERROR_ALREADY_EXISTS)"
+            ),
+        ),
+        TraceError::EtwNativeError(EvntraceNativeError::IoError(io_err)) => {
+            let code = io_err.raw_os_error();
+            let detail = match code {
+                Some(5) => format!(
+                    "access denied (Win32 error 5 / ERROR_ACCESS_DENIED: {io_err})"
+                ),
+                Some(c) => format!("Win32 error {c}: {io_err}"),
+                None => format!("{io_err}"),
+            };
+            (code, detail)
+        }
+    };
+
+    format!(
+        "Failed to start ETW session '{ETW_SESSION_NAME}' for provider GUID {KERNEL_FILE_PROVIDER_GUID}: {detail} (code={win32_code:?}, raw={err:?}). Check for a conflicting '{ETW_SESSION_NAME}' session (`logman query -ets` / `logman stop {ETW_SESSION_NAME} -ets`) and verify Estus is running with Administrator rights."
+    )
+}
+
 /// Manages a live `Microsoft-Windows-Kernel-File` ETW trace session and its in-memory aggregator.
 pub struct EtwTracker {
     aggregator: Arc<Mutex<EtwAggregator>>,
@@ -557,9 +1114,14 @@ pub struct EtwTracker {
 }
 
 impl EtwTracker {
-    /// Stops any stale session and starts a new real-time ETW trace on a background thread.
-    #[cfg(windows)]
+    /// Stops any stale session and starts a new real-time ETW trace without initial drive mappings.
     pub fn start() -> Result<Self> {
+        Self::start_with_drives(&[])
+    }
+
+    /// Stops any stale session and starts a new real-time ETW trace configured with `drives`.
+    #[cfg(windows)]
+    pub fn start_with_drives(drives: &[DriveInfo]) -> Result<Self> {
         use ferrisetw::parser::Parser;
         use ferrisetw::provider::Provider;
         use ferrisetw::schema_locator::SchemaLocator;
@@ -569,7 +1131,13 @@ impl EtwTracker {
         stop_stale_session();
 
         let volume_map = build_volume_map();
-        let aggregator = Arc::new(Mutex::new(EtwAggregator::new(volume_map)));
+        let fixed_volumes = build_fixed_volume_set();
+        let vol_to_drive = build_volume_to_drive_map(drives);
+        let aggregator = Arc::new(Mutex::new(EtwAggregator::new(
+            volume_map,
+            fixed_volumes,
+            vol_to_drive,
+        )));
         let active = Arc::new(AtomicBool::new(false));
 
         let agg_cb = Arc::clone(&aggregator);
@@ -595,7 +1163,13 @@ impl EtwTracker {
 
                 match event_id {
                     EVENT_WRITE => {
-                        let io_size: u32 = parser.try_parse("IoSize").unwrap_or(0);
+                        let io_size: u64 = parser
+                            .try_parse::<u32>("IoSize")
+                            .map(u64::from)
+                            .or_else(|_| parser.try_parse::<u64>("IoSize"))
+                            .or_else(|_| parser.try_parse::<u32>("TransferSize").map(u64::from))
+                            .or_else(|_| parser.try_parse::<u64>("TransferSize"))
+                            .unwrap_or(0);
                         if io_size == 0 {
                             return;
                         }
@@ -603,7 +1177,7 @@ impl EtwTracker {
                         let file_key: u64 = parser.try_parse("FileKey").unwrap_or(0);
                         let pid = record.process_id();
                         if let Ok(mut guard) = agg_cb.lock() {
-                            guard.record_write(pid, file_object, file_key, io_size as u64);
+                            guard.record_write(pid, file_object, file_key, io_size);
                         }
                     }
                     EVENT_CREATE | EVENT_CREATE_NEW_FILE => {
@@ -649,11 +1223,15 @@ impl EtwTracker {
             .named(String::from(ETW_SESSION_NAME))
             .enable(provider)
             .start_and_process()
-            .map_err(|e| anyhow::anyhow!("Failed to start ETW session '{ETW_SESSION_NAME}': {e:?}"))?;
+            .map_err(|e| {
+                let msg = format_etw_start_error(&e);
+                logger::log_error(&msg);
+                anyhow::anyhow!("{msg}")
+            })?;
 
         active.store(true, Ordering::SeqCst);
         logger::log_info(&format!(
-            "Started ETW session '{ETW_SESSION_NAME}' for Microsoft-Windows-Kernel-File"
+            "Started ETW session '{ETW_SESSION_NAME}' for Microsoft-Windows-Kernel-File ({KERNEL_FILE_PROVIDER_GUID})"
         ));
 
         Ok(Self {
@@ -665,8 +1243,38 @@ impl EtwTracker {
     }
 
     #[cfg(not(windows))]
-    pub fn start() -> Result<Self> {
+    pub fn start_with_drives(_drives: &[DriveInfo]) -> Result<Self> {
         anyhow::bail!("ETW tracking is only supported on Windows")
+    }
+
+    /// Rebuilds the local fixed-volume and physical-disk serial mapping when drives change.
+    pub fn update_drive_mapping(&self, drives: &[DriveInfo]) {
+        let volume_map = build_volume_map();
+        let fixed_volumes = build_fixed_volume_set();
+        let vol_to_drive = build_volume_to_drive_map(drives);
+        if let Ok(mut guard) = self.aggregator.lock() {
+            guard.update_mapping(volume_map, fixed_volumes, vol_to_drive);
+        }
+    }
+
+    /// Returns cumulative ETW bytes written by `pid`, keyed by `drive_id`.
+    pub fn measured_bytes_for_pid_by_drive(&self, pid: u32) -> HashMap<String, u64> {
+        let Ok(guard) = self.aggregator.lock() else {
+            return HashMap::new();
+        };
+        guard
+            .pid_drive_bytes
+            .iter()
+            .filter(|((p, _), _)| *p == pid)
+            .map(|((_, drive_id), bytes)| (drive_id.clone(), *bytes))
+            .collect()
+    }
+
+    /// Clears cumulative per-drive ETW byte counters tracked for `pid`.
+    pub fn reset_pid_counter(&self, pid: u32) {
+        if let Ok(mut guard) = self.aggregator.lock() {
+            guard.pid_drive_bytes.retain(|(p, _), _| *p != pid);
+        }
     }
 
     /// Returns `true` if the ETW trace session is currently active.
@@ -674,11 +1282,11 @@ impl EtwTracker {
         self.active.load(Ordering::SeqCst)
     }
 
-    /// Flushes all aggregated hourly process writes and daily folder writes to SQLite.
+    /// Flushes all aggregated per-drive hourly process writes and daily folder writes to SQLite.
     ///
     /// Releases the aggregator mutex before performing any database writes.
     pub fn flush_to_db(&self, conn: &Connection) -> Result<()> {
-        let (by_hour, by_day) = {
+        let (by_drive_hour, by_drive_day) = {
             let mut guard = self
                 .aggregator
                 .lock()
@@ -686,16 +1294,28 @@ impl EtwTracker {
             guard.drain_for_flush()
         };
 
-        for (hour_ts, entries) in by_hour {
+        for ((drive_id, hour_ts), entries) in by_drive_hour {
             if !entries.is_empty() {
-                crate::db::upsert_process_writes_hourly(conn, None, hour_ts, "etw", &entries)?;
+                crate::db::upsert_process_writes_hourly(
+                    conn,
+                    Some(&drive_id),
+                    hour_ts,
+                    "etw",
+                    &entries,
+                )?;
             }
         }
 
-        for (day, entries) in by_day {
+        for ((drive_id, day), entries) in by_drive_day {
             let top = top_n_folders(&entries, MAX_FOLDERS_PER_DAY);
             if !top.is_empty() {
-                crate::db::upsert_folder_writes_daily(conn, day, &top, MAX_FOLDERS_PER_DAY)?;
+                crate::db::upsert_folder_writes_daily_for_drive(
+                    conn,
+                    Some(&drive_id),
+                    day,
+                    &top,
+                    MAX_FOLDERS_PER_DAY,
+                )?;
             }
         }
 
@@ -736,6 +1356,27 @@ impl Drop for EtwTracker {
 #[cfg(windows)]
 unsafe extern "system" {
     fn QueryDosDeviceW(lp_device_name: *const u16, lp_target_path: *mut u16, ucch_max: u32) -> u32;
+    fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+    fn CreateFileW(
+        lp_file_name: *const u16,
+        dw_desired_access: u32,
+        dw_share_mode: u32,
+        lp_security_attributes: *const std::ffi::c_void,
+        dw_creation_disposition: u32,
+        dw_flags_and_attributes: u32,
+        h_template_file: *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    fn DeviceIoControl(
+        h_device: *mut std::ffi::c_void,
+        dw_io_control_code: u32,
+        lp_in_buffer: *const std::ffi::c_void,
+        n_in_buffer_size: u32,
+        lp_out_buffer: *mut std::ffi::c_void,
+        n_out_buffer_size: u32,
+        lp_bytes_returned: *mut u32,
+        lp_overlapped: *mut std::ffi::c_void,
+    ) -> i32;
+    fn GetLastError() -> u32;
     fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32)
         -> *mut std::ffi::c_void;
     fn QueryFullProcessImageNameW(
@@ -859,5 +1500,153 @@ mod tests {
         assert_eq!(WriteSource::Sysinfo.to_string(), "sysinfo");
         assert!(WriteSource::Etw.honest_label().to_lowercase().contains("logical"));
         assert!(WriteSource::Etw.honest_label().contains("SMART"));
+    }
+
+    #[test]
+    fn is_local_fixed_volume_path_filters_strictly() {
+        let mut fixed = HashSet::new();
+        fixed.insert("\\Device\\HarddiskVolume1".to_string());
+        fixed.insert("\\Device\\HarddiskVolume3".to_string());
+
+        assert!(is_local_fixed_volume_path(
+            "\\Device\\HarddiskVolume1\\Users\\alex\\doc.txt",
+            &fixed
+        ));
+        assert!(is_local_fixed_volume_path(
+            "\\device\\harddiskvolume3\\projects\\file.rs",
+            &fixed
+        ));
+        assert!(is_local_fixed_volume_path(
+            "\\Device\\HarddiskVolume3",
+            &fixed
+        ));
+
+        // Non-disk devices and network redirectors must always be excluded.
+        assert!(!is_local_fixed_volume_path(
+            "\\Device\\NamedPipe\\mojo.1234",
+            &fixed
+        ));
+        assert!(!is_local_fixed_volume_path(
+            "\\Device\\Mailslot\\browse",
+            &fixed
+        ));
+        assert!(!is_local_fixed_volume_path(
+            "\\Device\\Mup\\server\\share\\file.bin",
+            &fixed
+        ));
+        assert!(!is_local_fixed_volume_path(
+            "\\Device\\LanmanRedirector\\server\\share\\file.bin",
+            &fixed
+        ));
+        assert!(!is_local_fixed_volume_path(
+            "\\Device\\CdRom0\\setup.exe",
+            &fixed
+        ));
+
+        // Removable or unmapped volume, and boundary safety (Volume1 vs Volume10).
+        assert!(!is_local_fixed_volume_path(
+            "\\Device\\HarddiskVolume4\\usb.dat",
+            &fixed
+        ));
+        assert!(!is_local_fixed_volume_path(
+            "\\Device\\HarddiskVolume10\\file.dat",
+            &fixed
+        ));
+
+        // Even if an excluded device name were passed in fixed_volumes, it stays rejected.
+        let mut poisoned = fixed.clone();
+        poisoned.insert("\\Device\\NamedPipe".to_string());
+        assert!(!is_local_fixed_volume_path(
+            "\\Device\\NamedPipe\\secret",
+            &poisoned
+        ));
+    }
+
+    #[test]
+    fn map_device_path_to_drive_handles_multiple_and_boundaries() {
+        let mut vol_to_drive = HashMap::new();
+        vol_to_drive.insert("\\Device\\HarddiskVolume1".to_string(), "drive_x".to_string());
+        vol_to_drive.insert("\\Device\\HarddiskVolume3".to_string(), "drive_y".to_string());
+        vol_to_drive.insert(
+            "\\Device\\HarddiskVolume10".to_string(),
+            "multiple".to_string(),
+        );
+
+        assert_eq!(
+            map_device_path_to_drive("\\Device\\HarddiskVolume1\\foo\\bar.bin", &vol_to_drive),
+            Some("drive_x".to_string())
+        );
+        assert_eq!(
+            map_device_path_to_drive("\\device\\harddiskvolume3\\baz.dat", &vol_to_drive),
+            Some("drive_y".to_string())
+        );
+        assert_eq!(
+            map_device_path_to_drive("\\Device\\HarddiskVolume10\\spanned.iso", &vol_to_drive),
+            Some("multiple".to_string())
+        );
+        assert_eq!(
+            map_device_path_to_drive("\\Device\\HarddiskVolume100\\other.dat", &vol_to_drive),
+            None
+        );
+        assert_eq!(
+            map_device_path_to_drive("\\Device\\HarddiskVolume9\\unmapped.dat", &vol_to_drive),
+            None
+        );
+    }
+
+    #[test]
+    fn classify_process_name_attributes_system_files() {
+        assert_eq!(
+            classify_process_name("\\Device\\HarddiskVolume1\\pagefile.sys", "svchost.exe".to_string()),
+            "System"
+        );
+        assert_eq!(
+            classify_process_name("C:\\HIBERFIL.SYS", "dwm.exe".to_string()),
+            "System"
+        );
+        assert_eq!(
+            classify_process_name("C:/swapfile.sys", "pid:999".to_string()),
+            "System"
+        );
+        assert_eq!(
+            classify_process_name("C:\\Users\\alex\\notes.txt", "notepad.exe".to_string()),
+            "notepad.exe"
+        );
+    }
+
+    #[test]
+    fn match_serial_to_drive_id_is_robust() {
+        let drives = vec![
+            DriveInfo {
+                id: "S64J-NF0R_Samsung_980".to_string(),
+                serial: "S64J-NF0R 1234".to_string(),
+                model: "Samsung 980".to_string(),
+                capacity_bytes: 1_000_000_000_000,
+                protocol: "NVMe".to_string(),
+                device_path: "/dev/nvme0".to_string(),
+                nickname: None,
+                enabled: true,
+            },
+            DriveInfo {
+                id: "WD99_WD_Black".to_string(),
+                serial: "WD-998877".to_string(),
+                model: "WD Black".to_string(),
+                capacity_bytes: 2_000_000_000_000,
+                protocol: "NVMe".to_string(),
+                device_path: "/dev/nvme1".to_string(),
+                nickname: None,
+                enabled: true,
+            },
+        ];
+
+        assert_eq!(
+            match_serial_to_drive_id(" s64jnf0r1234 ", &drives),
+            Some("S64J-NF0R_Samsung_980".to_string())
+        );
+        assert_eq!(
+            match_serial_to_drive_id("wd 9988-77", &drives),
+            Some("WD99_WD_Black".to_string())
+        );
+        assert_eq!(match_serial_to_drive_id("UNKNOWN-999", &drives), None);
     }
 }

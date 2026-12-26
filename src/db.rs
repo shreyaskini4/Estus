@@ -8,6 +8,47 @@ use crate::smart::{DriveInfo, SmartSnapshot};
 /// Maximum elapsed seconds between consecutive snapshots before attributing writes to offline/gap.
 pub const GAP_THRESHOLD_SECS: i64 = 900;
 
+/// Display label for historical rows written before per-drive attribution was tracked (`drive_id IS NULL`).
+pub const UNKNOWN_DRIVE_LABEL: &str = "Unknown drive (before per-drive tracking)";
+
+/// Converts a UTC epoch timestamp into a calendar date in the given `TimeZone`
+/// (e.g., `chrono::Local` at runtime or a fixed offset like `UTC+05:30` in tests)
+/// without panicking.
+pub fn ts_to_tz_date<Tz: chrono::TimeZone>(ts: i64, tz: &Tz) -> Option<chrono::NaiveDate> {
+    chrono::DateTime::from_timestamp(ts, 0).map(|dt| dt.with_timezone(tz).date_naive())
+}
+
+/// Resolves local midnight for `day` in `tz` to a UTC epoch timestamp without panicking.
+/// Handles `Single`, `Ambiguous` (picks earliest), and `None` (DST spring-forward gap:
+/// advances hour-by-hour safely, falling back to UTC midnight if needed).
+fn resolve_tz_midnight<Tz: chrono::TimeZone>(day: chrono::NaiveDate, tz: &Tz) -> i64 {
+    let naive_midnight = day
+        .and_hms_opt(0, 0, 0)
+        .expect("00:00:00 is always a valid time");
+    for hour_offset in 0..=3 {
+        let candidate = naive_midnight + chrono::Duration::hours(hour_offset);
+        match tz.from_local_datetime(&candidate) {
+            chrono::LocalResult::Single(dt) => return dt.timestamp(),
+            chrono::LocalResult::Ambiguous(earliest, _latest) => return earliest.timestamp(),
+            chrono::LocalResult::None => continue,
+        }
+    }
+    chrono::Utc.from_utc_datetime(&naive_midnight).timestamp()
+}
+
+/// Returns the half-open UTC epoch timestamp range `[start_ts, end_ts)` covering
+/// the full local calendar day `day` in timezone `tz`.
+/// Safe across DST transitions (ambiguous fall-back or skipped spring-forward midnights)
+/// and never panics.
+pub fn local_day_bounds_ts<Tz: chrono::TimeZone>(day: chrono::NaiveDate, tz: &Tz) -> (i64, i64) {
+    let start_ts = resolve_tz_midnight(day, tz);
+    let end_ts = match day.succ_opt() {
+        Some(next_day) => resolve_tz_midnight(next_day, tz),
+        None => start_ts.saturating_add(86_400),
+    };
+    (start_ts, end_ts)
+}
+
 /// Hourly aggregated write volume (timestamp truncated to start of hour UTC).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HourlyWrites {
@@ -229,10 +270,10 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
              ON process_writes_hourly(hour_ts);
 
          CREATE TABLE IF NOT EXISTS folder_writes_daily (
+             drive_id TEXT,
              day TEXT NOT NULL,
              folder_path TEXT NOT NULL,
-             bytes INTEGER NOT NULL,
-             PRIMARY KEY (day, folder_path)
+             bytes INTEGER NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_fwd_day ON folder_writes_daily(day);
 
@@ -257,6 +298,47 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     if user_version < 3 {
         conn.execute("PRAGMA user_version = 3", [])?;
         crate::logger::log_info("Database migrated to version 3 (v2 schema)");
+    }
+
+    if user_version < 4 {
+        conn.execute("PRAGMA user_version = 4", [])?;
+        crate::logger::log_info(
+            "Database migrated to version 4: daily write totals and chart values are recomputed on demand from raw ssd_snapshots UTC epoch timestamps in local time (with proportional midnight splitting); process_writes_hourly stores UTC hour epochs and is bucketed in local time at query time; folder_writes_daily has no raw hourly source table so existing rows are preserved as-is",
+        );
+    }
+
+    // Migration to version 5: Add drive_id column to folder_writes_daily and enforce per-drive unique index.
+    let mut stmt_fwd = conn.prepare("PRAGMA table_info(folder_writes_daily)")?;
+    let fwd_cols: Vec<String> = stmt_fwd
+        .query_map([], |row| row.get(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !fwd_cols.iter().any(|c| c == "drive_id") {
+        conn.execute_batch(
+            "CREATE TABLE folder_writes_daily_new (
+                 drive_id TEXT,
+                 day TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 bytes INTEGER NOT NULL
+             );
+             INSERT INTO folder_writes_daily_new (drive_id, day, folder_path, bytes)
+             SELECT NULL, day, folder_path, bytes FROM folder_writes_daily;
+             DROP TABLE folder_writes_daily;
+             ALTER TABLE folder_writes_daily_new RENAME TO folder_writes_daily;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_fwd_unique
+             ON folder_writes_daily(COALESCE(drive_id, ''), day, folder_path);
+         CREATE INDEX IF NOT EXISTS idx_fwd_day ON folder_writes_daily(day);
+         CREATE INDEX IF NOT EXISTS idx_fwd_drive_day ON folder_writes_daily(drive_id, day);",
+    )?;
+
+    if user_version < 5 {
+        conn.execute("PRAGMA user_version = 5", [])?;
+        crate::logger::log_info(
+            "Database migrated to version 5: added nullable drive_id column and per-drive indexes to folder_writes_daily while preserving legacy rows with drive_id = NULL",
+        );
     }
 
     Ok(())
@@ -435,6 +517,99 @@ pub fn insert_process_deltas(conn: &Connection, ts: i64, deltas: &[(String, u64)
     Ok(())
 }
 
+/// Pure, timezone-parameterized core for computing daily SMART write totals from
+/// chronologically ordered `(ts, data_units_written)` snapshots for a single drive.
+///
+/// When two consecutive snapshots span different calendar dates in `tz`, `delta_bytes`
+/// is split proportionally by elapsed time across each spanned date (with any integer
+/// rounding remainder placed on the final date so the split pieces sum to `delta_bytes`
+/// with zero rounding loss). Intervals exceeding `GAP_THRESHOLD_SECS` are attributed
+/// to `gap_bytes`; shorter intervals are attributed to `active_bytes`.
+/// Counter resets/wraps (`current < previous`) are ignored and logged.
+pub fn compute_daily_writes_in_tz<Tz: chrono::TimeZone>(
+    snapshots: &[(i64, u64)],
+    tz: &Tz,
+) -> std::collections::BTreeMap<NaiveDate, DailyWrites> {
+    let mut per_day: std::collections::BTreeMap<NaiveDate, DailyWrites> =
+        std::collections::BTreeMap::new();
+
+    let mut prev_snap: Option<(i64, u64)> = None;
+    for &(ts, written) in snapshots {
+        if let Some((prev_ts, prev_written)) = prev_snap {
+            if written < prev_written {
+                crate::logger::log_warn(&format!(
+                    "SMART counter reset/wrap detected: prev={}, current={}. Ignoring delta.",
+                    prev_written, written
+                ));
+            } else {
+                let delta_units = written - prev_written;
+                let delta_bytes = delta_units.saturating_mul(512_000);
+                let elapsed_secs = ts.saturating_sub(prev_ts);
+                let is_gap = elapsed_secs > GAP_THRESHOLD_SECS;
+
+                let add_bytes = |map: &mut std::collections::BTreeMap<NaiveDate, DailyWrites>,
+                                 date: NaiveDate,
+                                 bytes: u64| {
+                    let entry = map.entry(date).or_insert(DailyWrites {
+                        date,
+                        active_bytes: 0,
+                        gap_bytes: 0,
+                    });
+                    if is_gap {
+                        entry.gap_bytes = entry.gap_bytes.saturating_add(bytes);
+                    } else {
+                        entry.active_bytes = entry.active_bytes.saturating_add(bytes);
+                    }
+                };
+
+                match (ts_to_tz_date(prev_ts, tz), ts_to_tz_date(ts, tz)) {
+                    (Some(prev_date), Some(curr_date))
+                        if prev_date < curr_date && ts > prev_ts =>
+                    {
+                        let total_elapsed = (ts - prev_ts) as u128;
+                        let mut allocated: u64 = 0;
+                        let mut day = prev_date;
+                        while day <= curr_date {
+                            if day == curr_date {
+                                let remainder = delta_bytes.saturating_sub(allocated);
+                                if remainder > 0 || delta_bytes == 0 {
+                                    add_bytes(&mut per_day, day, remainder);
+                                }
+                                break;
+                            }
+
+                            let (day_start, day_end) = local_day_bounds_ts(day, tz);
+                            let seg_start = prev_ts.max(day_start);
+                            let seg_end = ts.min(day_end);
+                            let seg_secs = seg_end.saturating_sub(seg_start).max(0) as u128;
+                            let share = ((delta_bytes as u128) * seg_secs / total_elapsed) as u64;
+                            if share > 0 {
+                                add_bytes(&mut per_day, day, share);
+                                allocated = allocated.saturating_add(share);
+                            }
+
+                            match day.succ_opt() {
+                                Some(next) => day = next,
+                                None => break,
+                            }
+                        }
+                    }
+                    (_, Some(curr_date)) => {
+                        add_bytes(&mut per_day, curr_date, delta_bytes);
+                    }
+                    (Some(prev_date), None) => {
+                        add_bytes(&mut per_day, prev_date, delta_bytes);
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        prev_snap = Some((ts, written));
+    }
+
+    per_day
+}
+
 /// Computes daily total bytes written over the last `days` days based ONLY on SMART snapshots.
 /// If `drive_id` is `Some(id)`, returns daily writes for that drive based on SMART snapshots.
 /// If `drive_id` is `None`, aggregates and sums writes across all drives by date.
@@ -443,6 +618,7 @@ pub fn insert_process_deltas(conn: &Connection, ts: i64, deltas: &[(String, u64)
 /// to `gap_bytes` (writes while Estus was not running), while normal intervals <= 900s are attributed
 /// to `active_bytes`. The first snapshot for each drive serves as baseline and counts as zero bytes.
 /// If a counter reset/wrap occurs (current < previous), the delta is ignored (0 bytes) and a warning is logged.
+/// Intervals spanning local midnight are split proportionally by elapsed time across the spanned dates.
 pub fn daily_writes(
     conn: &Connection,
     drive_id: Option<&str>,
@@ -479,36 +655,20 @@ pub fn daily_writes(
             Ok((ts, written as u64))
         })?;
 
-        let mut prev_snap: Option<(i64, u64)> = None;
+        let mut snaps = Vec::new();
         for row in rows {
-            let (ts, written) = row?;
-            if let Some((prev_ts, prev_written)) = prev_snap
-                && let Some(dt) = chrono::DateTime::from_timestamp(ts, 0)
-            {
-                let date = dt.with_timezone(&chrono::Local).date_naive();
-                let entry = per_day.entry(date).or_insert(DailyWrites {
-                    date,
-                    active_bytes: 0,
-                    gap_bytes: 0,
-                });
+            snaps.push(row?);
+        }
 
-                if written < prev_written {
-                    crate::logger::log_warn(&format!(
-                        "SMART counter reset/wrap detected for drive '{}': prev={}, current={}. Ignoring delta.",
-                        id, prev_written, written
-                    ));
-                } else {
-                    let delta_units = written - prev_written;
-                    let delta_bytes = delta_units.saturating_mul(512_000);
-                    let elapsed_secs = ts.saturating_sub(prev_ts);
-                    if elapsed_secs > GAP_THRESHOLD_SECS {
-                        entry.gap_bytes = entry.gap_bytes.saturating_add(delta_bytes);
-                    } else {
-                        entry.active_bytes = entry.active_bytes.saturating_add(delta_bytes);
-                    }
-                }
-            }
-            prev_snap = Some((ts, written));
+        let drive_per_day = compute_daily_writes_in_tz(&snaps, &chrono::Local);
+        for (date, dw) in drive_per_day {
+            let entry = per_day.entry(date).or_insert(DailyWrites {
+                date,
+                active_bytes: 0,
+                gap_bytes: 0,
+            });
+            entry.active_bytes = entry.active_bytes.saturating_add(dw.active_bytes);
+            entry.gap_bytes = entry.gap_bytes.saturating_add(dw.gap_bytes);
         }
     }
 
@@ -520,6 +680,38 @@ pub fn daily_writes(
         .collect();
 
     Ok(res)
+}
+
+/// Computes daily SMART write totals over the last `days` days for each drive separately,
+/// keyed by `drive_id`. Drives with no daily write entries in the requested window are omitted.
+pub fn daily_writes_per_drive(
+    conn: &Connection,
+    days: u32,
+) -> Result<std::collections::BTreeMap<String, Vec<DailyWrites>>> {
+    let mut per_drive = std::collections::BTreeMap::new();
+    if days == 0 {
+        return Ok(per_drive);
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT drive_id
+         FROM ssd_snapshots
+         WHERE drive_id IS NOT NULL AND drive_id != ''
+         ORDER BY drive_id ASC",
+    )?;
+    let drive_ids: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    for id in drive_ids {
+        let writes = daily_writes(conn, Some(&id), days)?;
+        if !writes.is_empty() {
+            per_drive.insert(id, writes);
+        }
+    }
+
+    Ok(per_drive)
 }
 
 /// Retrieves the top processes by total bytes written since `since_ts`, ordered descending.
@@ -680,9 +872,11 @@ pub fn upsert_process_writes_hourly(
     Ok(())
 }
 
-/// Batch-upserts daily folder write totals and caps retained folders for `day` to the top `max_folders_per_day`.
-pub fn upsert_folder_writes_daily(
+/// Batch-upserts daily folder write totals for an optional `drive_id` and caps retained folders
+/// per `(drive_id, day)` to the top `max_folders_per_day`.
+pub fn upsert_folder_writes_daily_for_drive(
     conn: &Connection,
+    drive_id: Option<&str>,
     day: NaiveDate,
     entries: &[(String, u64)],
     max_folders_per_day: usize,
@@ -694,30 +888,43 @@ pub fn upsert_folder_writes_daily(
     let tx = conn.unchecked_transaction()?;
     {
         let mut stmt = tx.prepare_cached(
-            "INSERT INTO folder_writes_daily (day, folder_path, bytes)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(day, folder_path)
+            "INSERT INTO folder_writes_daily (drive_id, day, folder_path, bytes)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(COALESCE(drive_id, ''), day, folder_path)
              DO UPDATE SET bytes = bytes + excluded.bytes",
         )?;
         for (folder, bytes) in entries {
-            stmt.execute(params![day_str, folder, *bytes as i64])?;
+            stmt.execute(params![drive_id, day_str, folder, *bytes as i64])?;
         }
     }
     if max_folders_per_day > 0 {
         tx.execute(
             "DELETE FROM folder_writes_daily
-             WHERE day = ?1
+             WHERE drive_id IS ?1
+               AND day = ?2
                AND folder_path NOT IN (
                    SELECT folder_path FROM folder_writes_daily
-                   WHERE day = ?1
+                   WHERE drive_id IS ?1
+                     AND day = ?2
                    ORDER BY bytes DESC, folder_path ASC
-                   LIMIT ?2
+                   LIMIT ?3
                )",
-            params![day_str, max_folders_per_day as i64],
+            params![drive_id, day_str, max_folders_per_day as i64],
         )?;
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Batch-upserts daily folder write totals with `drive_id = None` (legacy compatibility helper)
+/// and caps retained folders for `day` to the top `max_folders_per_day`.
+pub fn upsert_folder_writes_daily(
+    conn: &Connection,
+    day: NaiveDate,
+    entries: &[(String, u64)],
+    max_folders_per_day: usize,
+) -> Result<()> {
+    upsert_folder_writes_daily_for_drive(conn, None, day, entries, max_folders_per_day)
 }
 
 /// Aggregates hourly process write totals over the last `days` days, ordered ascending by `hour_ts`.
@@ -778,10 +985,7 @@ pub fn day_detail(
     drive_id: Option<&str>,
     day: NaiveDate,
 ) -> Result<DayDetail> {
-    let day_start_ts = chrono::Utc
-        .from_utc_datetime(&day.and_hms_opt(0, 0, 0).expect("valid midnight"))
-        .timestamp();
-    let day_end_ts = day_start_ts + 86_400;
+    let (day_start_ts, day_end_ts) = local_day_bounds_ts(day, &chrono::Local);
     let day_str = day.format("%Y-%m-%d").to_string();
 
     // Total bytes from SMART daily_writes (spanning back far enough to cover `day`)
@@ -865,20 +1069,38 @@ pub fn day_detail(
         }
     }
 
-    // Top folders for this day
-    let mut stmt_f = conn.prepare(
-        "SELECT folder_path, bytes
-         FROM folder_writes_daily
-         WHERE day = ?1
-         ORDER BY bytes DESC, folder_path ASC
-         LIMIT 20",
-    )?;
+    // Top folders for this day (filtered by drive_id when specified)
     let mut top_folders = Vec::new();
-    let f_rows = stmt_f.query_map(params![day_str], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
-    })?;
-    for row in f_rows {
-        top_folders.push(row?);
+    if let Some(id) = drive_id {
+        let mut stmt_f = conn.prepare(
+            "SELECT folder_path, SUM(bytes) AS total
+             FROM folder_writes_daily
+             WHERE drive_id = ?1 AND day = ?2
+             GROUP BY folder_path
+             ORDER BY total DESC, folder_path ASC
+             LIMIT 20",
+        )?;
+        let f_rows = stmt_f.query_map(params![id, day_str], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+        })?;
+        for row in f_rows {
+            top_folders.push(row?);
+        }
+    } else {
+        let mut stmt_f = conn.prepare(
+            "SELECT folder_path, SUM(bytes) AS total
+             FROM folder_writes_daily
+             WHERE day = ?1
+             GROUP BY folder_path
+             ORDER BY total DESC, folder_path ASC
+             LIMIT 20",
+        )?;
+        let f_rows = stmt_f.query_map(params![day_str], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+        })?;
+        for row in f_rows {
+            top_folders.push(row?);
+        }
     }
 
     Ok(DayDetail {
@@ -934,6 +1156,102 @@ pub fn temperature_history(
         }
     }
     Ok(result)
+}
+
+/// Returns top processes from `process_writes_hourly` since `since_ts`, paired with their `drive_id`,
+/// ordered descending by total bytes written.
+///
+/// When `drive_id` is `Some(id)`, matches strictly `drive_id = id` (never mixing other drives or NULL rows).
+/// When `drive_id` is `None`, rows remain grouped by `(drive_id, process_name)`.
+/// When `source` is `Some(src)`, filters strictly by that source.
+pub fn top_processes_for_drive(
+    conn: &Connection,
+    drive_id: Option<&str>,
+    since_ts: i64,
+    source: Option<&str>,
+    limit: u32,
+) -> Result<Vec<(Option<String>, String, u64)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT drive_id, process_name, SUM(bytes) AS total
+         FROM process_writes_hourly
+         WHERE hour_ts >= ?1
+           AND (?2 IS NULL OR drive_id = ?2)
+           AND (?3 IS NULL OR source = ?3)
+         GROUP BY drive_id, process_name
+         ORDER BY total DESC, process_name ASC, COALESCE(drive_id, '') ASC
+         LIMIT ?4",
+    )?;
+    let rows = stmt.query_map(params![since_ts, drive_id, source, limit], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?.max(0) as u64,
+        ))
+    })?;
+    let mut result = Vec::new();
+    for row in rows {
+        result.push(row?);
+    }
+    Ok(result)
+}
+
+/// Returns top folders by cumulative bytes written since `since_day` (inclusive), paired with `drive_id`,
+/// ordered descending by total bytes written.
+///
+/// When `drive_id` is `Some(id)`, matches strictly `drive_id = id` (never mixing other drives or NULL rows).
+/// When `drive_id` is `None`, rows remain grouped by `(drive_id, folder_path)`.
+pub fn top_folders_for_drive(
+    conn: &Connection,
+    drive_id: Option<&str>,
+    since_day: NaiveDate,
+    limit: u32,
+) -> Result<Vec<(Option<String>, String, u64)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let since_str = since_day.format("%Y-%m-%d").to_string();
+    let mut stmt = conn.prepare(
+        "SELECT drive_id, folder_path, SUM(bytes) AS total
+         FROM folder_writes_daily
+         WHERE day >= ?1
+           AND (?2 IS NULL OR drive_id = ?2)
+         GROUP BY drive_id, folder_path
+         ORDER BY total DESC, folder_path ASC, COALESCE(drive_id, '') ASC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![since_str, drive_id, limit], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?.max(0) as u64,
+        ))
+    })?;
+    let mut result = Vec::new();
+    for row in rows {
+        result.push(row?);
+    }
+    Ok(result)
+}
+
+/// Sums `process_writes_hourly.bytes` for the specified `drive_id` and `source`
+/// for hours with `hour_ts >= since_ts`.
+pub fn measured_bytes_since(
+    conn: &Connection,
+    drive_id: &str,
+    since_ts: i64,
+    source: &str,
+) -> Result<u64> {
+    let total: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(bytes), 0)
+         FROM process_writes_hourly
+         WHERE drive_id = ?1 AND hour_ts >= ?2 AND source = ?3",
+        params![drive_id, since_ts, source],
+        |row| row.get(0),
+    )?;
+    Ok(total.max(0) as u64)
 }
 
 /// Returns top folders by cumulative bytes written since `since_day` (inclusive).
@@ -1133,7 +1451,7 @@ pub fn restore_from(src: &Path, target_db_path: &Path) -> Result<()> {
 pub fn prune(conn: &Connection, retention_days: u32) -> Result<()> {
     let now_ts = chrono::Utc::now().timestamp();
     let cutoff_ts = now_ts - (retention_days as i64) * 86_400;
-    let cutoff_day = (chrono::Utc::now().date_naive()
+    let cutoff_day = (chrono::Local::now().date_naive()
         - chrono::Duration::days(retention_days as i64))
     .format("%Y-%m-%d")
     .to_string();
@@ -1620,22 +1938,22 @@ mod tests {
             ..Default::default()
         })?;
 
-        // Query drive 1 specifically
-        let d1_writes = daily_writes(&conn, Some("drive1"), 3)?;
+        // Query drive 1 specifically (proportional split across spanned local dates preserves exact total)
+        let d1_writes = daily_writes(&conn, Some("drive1"), 4)?;
         assert!(!d1_writes.is_empty());
-        let today_d1 = d1_writes.last().unwrap().total_bytes();
-        assert_eq!(today_d1, 100 * 512_000);
+        let total_d1: u64 = d1_writes.iter().map(|d| d.total_bytes()).sum();
+        assert_eq!(total_d1, 150 * 512_000);
 
         // Query drive 2 specifically
-        let d2_writes = daily_writes(&conn, Some("drive2"), 3)?;
+        let d2_writes = daily_writes(&conn, Some("drive2"), 4)?;
         assert!(!d2_writes.is_empty());
-        let today_d2 = d2_writes.last().unwrap().total_bytes();
-        assert_eq!(today_d2, 100 * 512_000);
+        let total_d2: u64 = d2_writes.iter().map(|d| d.total_bytes()).sum();
+        assert_eq!(total_d2, 100 * 512_000);
 
         // Query aggregated ("All drives")
-        let all_writes = daily_writes(&conn, None, 3)?;
-        let today_all = all_writes.last().unwrap().total_bytes();
-        assert_eq!(today_all, (100 + 100) * 512_000);
+        let all_writes = daily_writes(&conn, None, 4)?;
+        let total_all: u64 = all_writes.iter().map(|d| d.total_bytes()).sum();
+        assert_eq!(total_all, (150 + 100) * 512_000);
 
         Ok(())
     }
@@ -1886,12 +2204,14 @@ mod tests {
         })?;
 
         let writes = daily_writes(&conn, Some("drive_tz"), 7)?;
+        // 23:55 -> 00:05 spans midnight evenly (300s on yesterday, 300s on today),
+        // so the 80-unit delta splits 40 / 40 across yesterday and today.
         let y_entry = writes.iter().find(|dw| dw.date == yesterday).expect("yesterday entry");
-        assert_eq!(y_entry.active_bytes, 50 * 512_000);
+        assert_eq!(y_entry.active_bytes, (50 + 40) * 512_000);
         assert_eq!(y_entry.gap_bytes, 0);
 
         let t_entry = writes.iter().find(|dw| dw.date == today).expect("today entry");
-        assert_eq!(t_entry.active_bytes, 80 * 512_000);
+        assert_eq!(t_entry.active_bytes, 40 * 512_000);
         assert_eq!(t_entry.gap_bytes, 0);
 
         Ok(())
@@ -2027,9 +2347,9 @@ mod tests {
         // Run init_schema which triggers migration to version 2
         init_schema(&conn)?;
 
-        // Verify version bumped to 2
+        // Verify version bumped to latest
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 3);
+        assert_eq!(version, 5);
 
         // Verify legacy process writes were purged
         let count_procs_after: i64 = conn.query_row("SELECT COUNT(*) FROM process_writes", [], |r| r.get(0))?;
@@ -2411,7 +2731,7 @@ mod tests {
         init_schema(&conn)?;
 
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        assert_eq!(version, 3);
+        assert_eq!(version, 5);
 
         // Existing snapshot preserved with NULL/None for new health fields
         let snap = latest_snapshot(&conn, "drive1")?.expect("preserved snapshot");
@@ -2534,10 +2854,9 @@ mod tests {
     #[test]
     fn test_day_detail_and_temperature_history() -> Result<()> {
         let conn = create_test_db();
-        let today_utc = chrono::Utc::now().date_naive();
-        let hour_ts = chrono::Utc
-            .from_utc_datetime(&today_utc.and_hms_opt(12, 0, 0).unwrap())
-            .timestamp();
+        let today_local = chrono::Local::now().date_naive();
+        let (day_start, _) = local_day_bounds_ts(today_local, &chrono::Local);
+        let hour_ts = ((day_start + 12 * 3600) / 3600) * 3600;
 
         upsert_process_writes_hourly(
             &conn,
@@ -2546,15 +2865,16 @@ mod tests {
             "etw",
             &[("rustc.exe".into(), 8_000_000), ("git.exe".into(), 1_000_000)],
         )?;
-        upsert_folder_writes_daily(
+        upsert_folder_writes_daily_for_drive(
             &conn,
-            today_utc,
+            Some("drive1"),
+            today_local,
             &[("D:\\target".into(), 8_000_000)],
             50,
         )?;
 
-        let detail = day_detail(&conn, Some("drive1"), today_utc)?;
-        assert_eq!(detail.day, today_utc);
+        let detail = day_detail(&conn, Some("drive1"), today_local)?;
+        assert_eq!(detail.day, today_local);
         assert_eq!(detail.top_processes[0], ("rustc.exe".to_string(), 8_000_000));
         assert_eq!(detail.top_folders[0], ("D:\\target".to_string(), 8_000_000));
         assert_eq!(detail.hourly_writes.len(), 1);
@@ -2697,6 +3017,496 @@ mod tests {
         assert_eq!(f_count, 1);
         // Old acknowledged alert removed; old unacknowledged alert kept
         assert_eq!(a_count, 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_ist_midnight_and_utc_midnight_boundaries() {
+        let ist = chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+
+        // 1. Local IST midnight: 23:55 -> 00:05 IST (18:25 -> 18:35 UTC)
+        let t_2355_ist = ist.with_ymd_and_hms(2026, 12, 25, 23, 55, 0).unwrap().timestamp();
+        let t_0005_ist = ist.with_ymd_and_hms(2026, 12, 26, 0, 5, 0).unwrap().timestamp();
+        assert_eq!(ts_to_tz_date(t_2355_ist, &ist), Some(d1));
+        assert_eq!(ts_to_tz_date(t_0005_ist, &ist), Some(d2));
+
+        let snaps = vec![(t_2355_ist, 1000), (t_0005_ist, 1100)]; // +100 units = 51,200,000 bytes
+        let res = compute_daily_writes_in_tz(&snaps, &ist);
+        assert_eq!(res.get(&d1).unwrap().active_bytes, 50 * 512_000);
+        assert_eq!(res.get(&d2).unwrap().active_bytes, 50 * 512_000);
+        assert_eq!(res.get(&d1).unwrap().gap_bytes, 0);
+        assert_eq!(res.get(&d2).unwrap().gap_bytes, 0);
+
+        // 2. Around 00:00 UTC (05:25 -> 05:35 IST): both MUST stay on the same local date d2
+        let t_0525_ist = ist.with_ymd_and_hms(2026, 12, 26, 5, 25, 0).unwrap().timestamp();
+        let t_0535_ist = ist.with_ymd_and_hms(2026, 12, 26, 5, 35, 0).unwrap().timestamp();
+        assert_eq!(ts_to_tz_date(t_0525_ist, &ist), Some(d2));
+        assert_eq!(ts_to_tz_date(t_0535_ist, &ist), Some(d2));
+
+        let utc_cross = vec![(t_0525_ist, 2000), (t_0535_ist, 2080)];
+        let res_utc = compute_daily_writes_in_tz(&utc_cross, &ist);
+        assert_eq!(res_utc.len(), 1);
+        assert_eq!(res_utc.get(&d2).unwrap().active_bytes, 80 * 512_000);
+        assert_eq!(res_utc.get(&d2).unwrap().gap_bytes, 0);
+    }
+
+    #[test]
+    fn test_proportional_midnight_split_active_and_rounding() {
+        let ist = chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+
+        // 23:55 -> 00:05 IST: 600s (<= 900s active), 50% / 50%, odd delta (101 units) so remainder goes to last day
+        let t_start = ist.with_ymd_and_hms(2026, 12, 25, 23, 55, 0).unwrap().timestamp();
+        let t_end = ist.with_ymd_and_hms(2026, 12, 26, 0, 5, 0).unwrap().timestamp();
+        let total_units = 101u64;
+        let total_bytes = total_units * 512_000;
+
+        let res = compute_daily_writes_in_tz(&[(t_start, 500), (t_end, 500 + total_units)], &ist);
+        let b1 = res.get(&d1).unwrap().active_bytes;
+        let b2 = res.get(&d2).unwrap().active_bytes;
+        assert_eq!(b1 + b2, total_bytes, "split must preserve exact total bytes");
+        assert_eq!(b1, total_bytes / 2);
+        assert_eq!(b2, total_bytes - total_bytes / 2);
+    }
+
+    #[test]
+    fn test_gap_midnight_split_attributed_to_gap_bytes() {
+        let ist = chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 25).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+
+        // 23:00 -> 01:00 IST: 7200s (> 900s GAP_THRESHOLD_SECS), 50% / 50%
+        let t_start = ist.with_ymd_and_hms(2026, 12, 25, 23, 0, 0).unwrap().timestamp();
+        let t_end = ist.with_ymd_and_hms(2026, 12, 26, 1, 0, 0).unwrap().timestamp();
+        let total_units = 200u64;
+        let total_bytes = total_units * 512_000;
+
+        let res = compute_daily_writes_in_tz(&[(t_start, 100), (t_end, 100 + total_units)], &ist);
+        assert_eq!(res.get(&d1).unwrap().active_bytes, 0);
+        assert_eq!(res.get(&d2).unwrap().active_bytes, 0);
+        assert_eq!(res.get(&d1).unwrap().gap_bytes, total_bytes / 2);
+        assert_eq!(res.get(&d2).unwrap().gap_bytes, total_bytes / 2);
+        assert_eq!(res.get(&d1).unwrap().gap_bytes + res.get(&d2).unwrap().gap_bytes, total_bytes);
+    }
+
+    #[test]
+    fn test_local_day_bounds_ts_dst_safe_no_panic() {
+        let ist = chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60).unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+        let (start, end) = local_day_bounds_ts(day, &ist);
+        assert_eq!(end - start, 86_400);
+        assert_eq!(ts_to_tz_date(start, &ist), Some(day));
+        assert_eq!(ts_to_tz_date(end - 1, &ist), Some(day));
+        assert_eq!(ts_to_tz_date(end, &ist), day.succ_opt());
+
+        // Also verify chrono::Local and NaiveDate::MAX never panic
+        let local_day = chrono::Local::now().date_naive();
+        let (ls, le) = local_day_bounds_ts(local_day, &chrono::Local);
+        assert!(le > ls);
+
+        let (ms, me) = local_day_bounds_ts(NaiveDate::MAX, &ist);
+        assert!(me >= ms);
+    }
+
+    #[test]
+    fn test_migration_v3_to_v4_preserves_data() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        let today = chrono::Local::now().date_naive();
+        let today_str = today.format("%Y-%m-%d").to_string();
+        let (day_start, _) = local_day_bounds_ts(today, &chrono::Local);
+        let t1 = day_start + 3600;
+        let t2 = t1 + 300;
+        let t3 = t2 + 300;
+        let hour_ts = t1.div_euclid(3600) * 3600;
+
+        conn.execute_batch(&format!(
+            "PRAGMA user_version = 3;
+             CREATE TABLE drives (
+                 id TEXT PRIMARY KEY,
+                 serial TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 capacity_bytes INTEGER NOT NULL,
+                 nickname TEXT,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 protocol TEXT DEFAULT '',
+                 device_path TEXT DEFAULT ''
+             );
+             CREATE TABLE ssd_snapshots (
+                 ts INTEGER NOT NULL,
+                 drive_id TEXT,
+                 data_units_written INTEGER NOT NULL,
+                 data_units_read INTEGER NOT NULL,
+                 percent_used INTEGER NOT NULL,
+                 available_spare INTEGER NOT NULL,
+                 power_on_hours INTEGER NOT NULL,
+                 power_cycles INTEGER NOT NULL,
+                 temperature_c INTEGER,
+                 warning_temp_time INTEGER,
+                 critical_temp_time INTEGER,
+                 media_errors INTEGER,
+                 unsafe_shutdowns INTEGER,
+                 critical_warning INTEGER,
+                 error_log_entries INTEGER
+             );
+             CREATE TABLE process_writes (
+                 ts INTEGER NOT NULL,
+                 process_name TEXT NOT NULL,
+                 bytes_delta INTEGER NOT NULL
+             );
+             CREATE TABLE process_writes_hourly (
+                 drive_id TEXT,
+                 hour_ts INTEGER NOT NULL,
+                 process_name TEXT NOT NULL,
+                 bytes INTEGER NOT NULL,
+                 source TEXT NOT NULL
+             );
+             CREATE TABLE folder_writes_daily (
+                 day TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 bytes INTEGER NOT NULL,
+                 PRIMARY KEY (day, folder_path)
+             );
+             INSERT INTO drives (id, serial, model, capacity_bytes) VALUES ('drive1', 'SN1', 'Model1', 1000000000);
+             INSERT INTO ssd_snapshots (ts, drive_id, data_units_written, data_units_read, percent_used, available_spare, power_on_hours, power_cycles)
+             VALUES ({t1}, 'drive1', 1000, 500, 2, 100, 50, 10),
+                    ({t2}, 'drive1', 1040, 510, 2, 100, 50, 10),
+                    ({t3}, 'drive1', 1100, 520, 2, 100, 50, 10);
+             INSERT INTO process_writes_hourly (drive_id, hour_ts, process_name, bytes, source)
+             VALUES ('drive1', {hour_ts}, 'test.exe', 12345, 'etw');
+             INSERT INTO folder_writes_daily (day, folder_path, bytes)
+             VALUES ('{today_str}', 'C:\\Temp', 67890);"
+        ))?;
+
+        init_schema(&conn)?;
+
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, 5);
+
+        // Existing rows across all tables are preserved
+        let snap_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM ssd_snapshots", [], |r| r.get(0))?;
+        assert_eq!(snap_count, 3);
+        let pwh_bytes: i64 = conn.query_row(
+            "SELECT bytes FROM process_writes_hourly WHERE process_name = 'test.exe'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(pwh_bytes, 12345);
+        let fwd_bytes: i64 = conn.query_row(
+            "SELECT bytes FROM folder_writes_daily WHERE day = ?1 AND folder_path = 'C:\\Temp'",
+            params![today_str],
+            |r| r.get(0),
+        )?;
+        assert_eq!(fwd_bytes, 67890);
+
+        // Today's total from daily_writes equals exact sum of today's local-time deltas
+        let expected_today_bytes = ((1040 - 1000) + (1100 - 1040)) * 512_000u64;
+        let dw = daily_writes(&conn, Some("drive1"), 7)?;
+        let today_dw = dw
+            .into_iter()
+            .find(|d| d.date == today)
+            .expect("today entry in daily_writes");
+        assert_eq!(today_dw.active_bytes, expected_today_bytes);
+        assert_eq!(today_dw.gap_bytes, 0);
+        assert_eq!(today_dw.total_bytes(), expected_today_bytes);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_migration_v4_to_v5_adds_folder_drive_id_and_preserves_null() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        let today = chrono::Local::now().date_naive();
+        let today_str = today.format("%Y-%m-%d").to_string();
+        let hour_ts = (chrono::Utc::now().timestamp() / 3600) * 3600;
+
+        conn.execute_batch(&format!(
+            "PRAGMA user_version = 4;
+             CREATE TABLE drives (
+                 id TEXT PRIMARY KEY,
+                 serial TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 capacity_bytes INTEGER NOT NULL,
+                 nickname TEXT,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 protocol TEXT DEFAULT '',
+                 device_path TEXT DEFAULT ''
+             );
+             CREATE TABLE ssd_snapshots (
+                 ts INTEGER NOT NULL,
+                 drive_id TEXT,
+                 data_units_written INTEGER NOT NULL,
+                 data_units_read INTEGER NOT NULL,
+                 percent_used INTEGER NOT NULL,
+                 available_spare INTEGER NOT NULL,
+                 power_on_hours INTEGER NOT NULL,
+                 power_cycles INTEGER NOT NULL,
+                 temperature_c INTEGER,
+                 warning_temp_time INTEGER,
+                 critical_temp_time INTEGER,
+                 media_errors INTEGER,
+                 unsafe_shutdowns INTEGER,
+                 critical_warning INTEGER,
+                 error_log_entries INTEGER
+             );
+             CREATE TABLE process_writes (
+                 ts INTEGER NOT NULL,
+                 process_name TEXT NOT NULL,
+                 bytes_delta INTEGER NOT NULL
+             );
+             CREATE TABLE process_writes_hourly (
+                 drive_id TEXT,
+                 hour_ts INTEGER NOT NULL,
+                 process_name TEXT NOT NULL,
+                 bytes INTEGER NOT NULL,
+                 source TEXT NOT NULL
+             );
+             CREATE UNIQUE INDEX idx_pwh_unique
+                 ON process_writes_hourly(COALESCE(drive_id, ''), hour_ts, process_name, source);
+             CREATE TABLE folder_writes_daily (
+                 day TEXT NOT NULL,
+                 folder_path TEXT NOT NULL,
+                 bytes INTEGER NOT NULL,
+                 PRIMARY KEY (day, folder_path)
+             );
+             INSERT INTO process_writes_hourly (drive_id, hour_ts, process_name, bytes, source)
+             VALUES (NULL, {hour_ts}, 'legacy_proc.exe', 11111, 'etw');
+             INSERT INTO folder_writes_daily (day, folder_path, bytes)
+             VALUES ('{today_str}', 'C:\\Legacy', 22222);"
+        ))?;
+
+        init_schema(&conn)?;
+
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, 5);
+
+        // Legacy folder row preserved with drive_id = NULL
+        let (fwd_drive, fwd_bytes): (Option<String>, i64) = conn.query_row(
+            "SELECT drive_id, bytes FROM folder_writes_daily WHERE day = ?1 AND folder_path = 'C:\\Legacy'",
+            params![today_str],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(fwd_drive, None);
+        assert_eq!(fwd_bytes, 22222);
+
+        // Legacy process row preserved with drive_id = NULL
+        let (pwh_drive, pwh_bytes): (Option<String>, i64) = conn.query_row(
+            "SELECT drive_id, bytes FROM process_writes_hourly WHERE process_name = 'legacy_proc.exe'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(pwh_drive, None);
+        assert_eq!(pwh_bytes, 11111);
+
+        // Same folder path can now coexist for drive A and NULL
+        upsert_folder_writes_daily_for_drive(
+            &conn,
+            Some("drive_a"),
+            today,
+            &[("C:\\Legacy".into(), 33333)],
+            10,
+        )?;
+        let rows = top_folders_for_drive(&conn, None, today, 10)?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], (Some("drive_a".to_string()), "C:\\Legacy".to_string(), 33333));
+        assert_eq!(rows[1], (None, "C:\\Legacy".to_string(), 22222));
+
+        // Re-running init_schema is idempotent and preserves all rows
+        init_schema(&conn)?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM folder_writes_daily", [], |r| r.get(0))?;
+        assert_eq!(count, 2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_per_drive_queries_isolate_drives() -> Result<()> {
+        let conn = create_test_db();
+        let today = chrono::Local::now().date_naive();
+        let (day_start, _) = local_day_bounds_ts(today, &chrono::Local);
+        let hour_ts = ((day_start + 10 * 3600) / 3600) * 3600;
+        let t_base = day_start + 3600;
+
+        // SMART snapshots for drive_a and drive_b
+        insert_snapshot(
+            &conn,
+            "drive_a",
+            &SmartSnapshot {
+                ts: t_base,
+                data_units_written: 100,
+                ..Default::default()
+            },
+        )?;
+        insert_snapshot(
+            &conn,
+            "drive_a",
+            &SmartSnapshot {
+                ts: t_base + 300,
+                data_units_written: 120, // +20 units
+                ..Default::default()
+            },
+        )?;
+        insert_snapshot(
+            &conn,
+            "drive_b",
+            &SmartSnapshot {
+                ts: t_base,
+                data_units_written: 500,
+                ..Default::default()
+            },
+        )?;
+        insert_snapshot(
+            &conn,
+            "drive_b",
+            &SmartSnapshot {
+                ts: t_base + 300,
+                data_units_written: 550, // +50 units
+                ..Default::default()
+            },
+        )?;
+
+        // Process writes across drive_a, drive_b, and legacy NULL
+        upsert_process_writes_hourly(
+            &conn,
+            Some("drive_a"),
+            hour_ts,
+            "etw",
+            &[("proc_shared.exe".into(), 1000), ("proc_a.exe".into(), 500)],
+        )?;
+        upsert_process_writes_hourly(
+            &conn,
+            Some("drive_a"),
+            hour_ts,
+            "delta",
+            &[("proc_a.exe".into(), 700)],
+        )?;
+        upsert_process_writes_hourly(
+            &conn,
+            Some("drive_b"),
+            hour_ts,
+            "etw",
+            &[("proc_shared.exe".into(), 4000), ("proc_b.exe".into(), 2000)],
+        )?;
+        upsert_process_writes_hourly(
+            &conn,
+            None,
+            hour_ts,
+            "etw",
+            &[("proc_legacy.exe".into(), 9000)],
+        )?;
+
+        // Folder writes across drive_a, drive_b, and legacy NULL with per-drive capping
+        upsert_folder_writes_daily_for_drive(
+            &conn,
+            Some("drive_a"),
+            today,
+            &[("C:\\shared".into(), 1000), ("C:\\only_a".into(), 500), ("C:\\drop_a".into(), 10)],
+            2,
+        )?;
+        upsert_folder_writes_daily_for_drive(
+            &conn,
+            Some("drive_b"),
+            today,
+            &[("D:\\only_b".into(), 5000), ("C:\\shared".into(), 3000), ("D:\\drop_b".into(), 20)],
+            2,
+        )?;
+        upsert_folder_writes_daily(
+            &conn,
+            today,
+            &[("C:\\legacy".into(), 8000)],
+            2,
+        )?;
+
+        // 1. daily_writes_per_drive keeps drive_a and drive_b strictly separate
+        let per_drive = daily_writes_per_drive(&conn, 7)?;
+        assert_eq!(per_drive.len(), 2);
+        assert_eq!(per_drive["drive_a"][0].total_bytes(), 20 * 512_000);
+        assert_eq!(per_drive["drive_b"][0].total_bytes(), 50 * 512_000);
+
+        // 2. top_processes_for_drive isolates drive_a, drive_b, and source
+        let procs_a_etw = top_processes_for_drive(&conn, Some("drive_a"), hour_ts, Some("etw"), 10)?;
+        assert_eq!(
+            procs_a_etw,
+            vec![
+                (Some("drive_a".to_string()), "proc_shared.exe".to_string(), 1000),
+                (Some("drive_a".to_string()), "proc_a.exe".to_string(), 500),
+            ]
+        );
+        let procs_a_all_src = top_processes_for_drive(&conn, Some("drive_a"), hour_ts, None, 10)?;
+        assert_eq!(
+            procs_a_all_src,
+            vec![
+                (Some("drive_a".to_string()), "proc_a.exe".to_string(), 1200),
+                (Some("drive_a".to_string()), "proc_shared.exe".to_string(), 1000),
+            ]
+        );
+        let procs_b = top_processes_for_drive(&conn, Some("drive_b"), hour_ts, Some("etw"), 10)?;
+        assert_eq!(
+            procs_b,
+            vec![
+                (Some("drive_b".to_string()), "proc_shared.exe".to_string(), 4000),
+                (Some("drive_b".to_string()), "proc_b.exe".to_string(), 2000),
+            ]
+        );
+        let procs_all = top_processes_for_drive(&conn, None, hour_ts, Some("etw"), 10)?;
+        assert_eq!(procs_all[0], (None, "proc_legacy.exe".to_string(), 9000));
+        assert_eq!(procs_all.len(), 5);
+
+        // 3. top_folders_for_drive isolates drive_a, drive_b, and NULL; capping is per-drive
+        let folders_a = top_folders_for_drive(&conn, Some("drive_a"), today, 10)?;
+        assert_eq!(
+            folders_a,
+            vec![
+                (Some("drive_a".to_string()), "C:\\shared".to_string(), 1000),
+                (Some("drive_a".to_string()), "C:\\only_a".to_string(), 500),
+            ]
+        );
+        let folders_b = top_folders_for_drive(&conn, Some("drive_b"), today, 10)?;
+        assert_eq!(
+            folders_b,
+            vec![
+                (Some("drive_b".to_string()), "D:\\only_b".to_string(), 5000),
+                (Some("drive_b".to_string()), "C:\\shared".to_string(), 3000),
+            ]
+        );
+        let folders_all = top_folders_for_drive(&conn, None, today, 10)?;
+        assert_eq!(folders_all.len(), 5);
+        assert_eq!(folders_all[0], (None, "C:\\legacy".to_string(), 8000));
+
+        // 4. measured_bytes_since isolates drive_id and source
+        assert_eq!(measured_bytes_since(&conn, "drive_a", hour_ts, "etw")?, 1500);
+        assert_eq!(measured_bytes_since(&conn, "drive_a", hour_ts, "delta")?, 700);
+        assert_eq!(measured_bytes_since(&conn, "drive_b", hour_ts, "etw")?, 6000);
+        assert_eq!(measured_bytes_since(&conn, "drive_a", hour_ts + 3600, "etw")?, 0);
+
+        // 5. day_detail filters top_folders (as well as processes/hourly/total) by drive_id
+        let detail_a = day_detail(&conn, Some("drive_a"), today)?;
+        assert_eq!(detail_a.total_bytes, 20 * 512_000);
+        assert_eq!(
+            detail_a.top_folders,
+            vec![
+                ("C:\\shared".to_string(), 1000),
+                ("C:\\only_a".to_string(), 500),
+            ]
+        );
+        let detail_b = day_detail(&conn, Some("drive_b"), today)?;
+        assert_eq!(detail_b.total_bytes, 50 * 512_000);
+        assert_eq!(
+            detail_b.top_folders,
+            vec![
+                ("D:\\only_b".to_string(), 5000),
+                ("C:\\shared".to_string(), 3000),
+            ]
+        );
+        let detail_all = day_detail(&conn, None, today)?;
+        assert_eq!(detail_all.total_bytes, 70 * 512_000);
+        assert_eq!(detail_all.top_folders[0], ("C:\\legacy".to_string(), 8000));
+        assert_eq!(detail_all.top_folders[1], ("D:\\only_b".to_string(), 5000));
+        assert_eq!(detail_all.top_folders[2], ("C:\\shared".to_string(), 4000));
 
         Ok(())
     }
