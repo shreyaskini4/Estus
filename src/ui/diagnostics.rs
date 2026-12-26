@@ -24,6 +24,9 @@ pub fn render(ui: &mut egui::Ui, theme: &Theme, app: &mut SsdWatchApp, snap: &Ui
             render_log_file_card(ui, theme);
             ui.add_space(SPACE_MD);
 
+            render_runtime_clock_card(ui, theme);
+            ui.add_space(SPACE_MD);
+
             render_raw_output_card(ui, theme, app, snap);
             ui.add_space(SPACE_MD);
 
@@ -140,6 +143,36 @@ fn render_log_file_card(ui: &mut egui::Ui, theme: &Theme) {
             &log_path.display().to_string(),
             theme.text_primary,
         );
+    });
+}
+
+fn render_runtime_clock_card(ui: &mut egui::Ui, theme: &Theme) {
+    let now = chrono::Local::now();
+    let launched_with = if crate::launched_minimized() {
+        "--minimized"
+    } else {
+        "normal"
+    };
+    let local_time = now.format("%Y-%m-%d %H:%M:%S").to_string();
+    let utc_offset = now.format("%:z").to_string();
+    let daily_reset = crate::app_core::format_time_until_midnight(now);
+
+    theme::card(ui, theme, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            egui::RichText::new("Runtime & Clock")
+                .size(FONT_HEADING)
+                .font(ui_medium(FONT_HEADING))
+                .color(theme.text_primary),
+        );
+
+        ui.add_space(SPACE_MD);
+        paint_hairline(ui, theme);
+
+        render_kv_row(ui, theme, "Launched with", launched_with, theme.text_primary);
+        render_kv_row(ui, theme, "Local time", &local_time, theme.text_primary);
+        render_kv_row(ui, theme, "UTC offset", &utc_offset, theme.text_secondary);
+        render_kv_row(ui, theme, "Daily reset", &daily_reset, theme.text_secondary);
     });
 }
 

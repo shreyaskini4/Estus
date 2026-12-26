@@ -782,6 +782,106 @@ pub const LOGON_INITIAL_DELAY_SECS: u64 = 20;
 pub const LOGON_RETRY_INTERVAL_SECS: u64 = 5;
 pub const LOGON_MAX_RETRIES: usize = 3;
 
+/// Wall-clock jump threshold (in seconds) used to detect resume from sleep/hibernate.
+pub const WALL_JUMP_WAKE_THRESHOLD_SECS: i64 = 60;
+
+/// Returns the current local calendar date. Never cache across midnight.
+pub fn current_local_date() -> NaiveDate {
+    Local::now().date_naive()
+}
+
+/// Computes the number of seconds until the next local midnight (00:00:00),
+/// handling DST transitions safely via `chrono::LocalResult` without panicking.
+pub fn seconds_until_next_local_midnight(now: chrono::DateTime<Local>) -> i64 {
+    let next_midnight = now
+        .date_naive()
+        .succ_opt()
+        .and_then(|tomorrow| tomorrow.and_hms_opt(0, 0, 0))
+        .and_then(|naive_dt| match naive_dt.and_local_timezone(Local) {
+            chrono::LocalResult::Single(dt) => Some(dt),
+            chrono::LocalResult::Ambiguous(earliest, _) => Some(earliest),
+            chrono::LocalResult::None => naive_dt
+                .checked_add_signed(chrono::Duration::hours(1))
+                .and_then(|dt2| dt2.and_local_timezone(Local).earliest()),
+        });
+
+    match next_midnight {
+        Some(target) => (target.timestamp() - now.timestamp()).max(0),
+        None => {
+            use chrono::Timelike;
+            let elapsed_today =
+                now.hour() as i64 * 3600 + now.minute() as i64 * 60 + now.second() as i64;
+            (86_400 - elapsed_today).max(0)
+        }
+    }
+}
+
+/// Formats the countdown until the next local midnight daily reset
+/// (e.g. `"next daily reset at 00:00 (in 4h 22m)"`).
+pub fn format_time_until_midnight(now: chrono::DateTime<Local>) -> String {
+    let secs = seconds_until_next_local_midnight(now);
+    let total_mins = secs / 60;
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    if hours > 0 {
+        format!("next daily reset at 00:00 (in {hours}h {mins}m)")
+    } else {
+        format!("next daily reset at 00:00 (in {mins}m)")
+    }
+}
+
+/// Refreshes daily write aggregates, per-drive daily writes, top processes, and top folders
+/// for the current local date, then wakes the UI thread via `mark_data_changed()`.
+pub fn refresh_daily_dashboard_state(state: &AppState) {
+    let Ok(conn) = crate::db::init_db() else {
+        return;
+    };
+
+    let now_ts = chrono::Utc::now().timestamp();
+    let today = current_local_date();
+    let today_start_ts = today
+        .and_hms_opt(0, 0, 0)
+        .and_then(|t| match t.and_local_timezone(Local) {
+            chrono::LocalResult::Single(dt) => Some(dt),
+            chrono::LocalResult::Ambiguous(earliest, _) => Some(earliest),
+            chrono::LocalResult::None => t
+                .checked_add_signed(chrono::Duration::hours(1))
+                .and_then(|dt2| dt2.and_local_timezone(Local).earliest()),
+        })
+        .map(|dt| dt.timestamp())
+        .unwrap_or(now_ts - 86_400);
+
+    let drives = crate::db::get_drives(&conn).unwrap_or_default();
+    let mut per_drive_writes = std::collections::HashMap::new();
+    for drive in &drives {
+        if let Ok(daily) = crate::db::daily_writes(&conn, Some(&drive.id), 30) {
+            per_drive_writes.insert(drive.id.clone(), daily);
+        }
+    }
+
+    let daily_writes = crate::db::daily_writes(&conn, None, 30).unwrap_or_default();
+    let top_today = crate::db::top_processes(&conn, today_start_ts, 10).unwrap_or_default();
+    let top_7d = crate::db::top_processes(&conn, now_ts - 7 * 86_400, 10).unwrap_or_default();
+    let top_30d = crate::db::top_processes(&conn, now_ts - 30 * 86_400, 10).unwrap_or_default();
+    let top_folders_today = crate::db::top_folders(&conn, today, 20).unwrap_or_default();
+    let top_folders_7d =
+        crate::db::top_folders(&conn, today - chrono::Duration::days(7), 20).unwrap_or_default();
+    let top_folders_30d =
+        crate::db::top_folders(&conn, today - chrono::Duration::days(30), 20).unwrap_or_default();
+
+    if let Ok(mut s) = state.lock() {
+        s.daily_writes = daily_writes;
+        s.per_drive_daily_writes = per_drive_writes;
+        s.top_processes_today = top_today;
+        s.top_processes_7d = top_7d;
+        s.top_processes_30d = top_30d;
+        s.top_folders_today = top_folders_today;
+        s.top_folders_7d = top_folders_7d;
+        s.top_folders_30d = top_folders_30d;
+        s.mark_data_changed();
+    }
+}
+
 /// Executes a complete SMART scan and query cycle for all detected and enabled drives.
 /// Returns `true` if drives were successfully discovered and queried, `false` otherwise.
 pub fn poll_smart_cycle(state: &AppState) -> bool {
@@ -1178,6 +1278,8 @@ pub fn spawn_procs_poller(state: AppState) -> std::thread::JoinHandle<()> {
             let mut collector = crate::procs::ProcCollector::new();
             let mut accumulated_deltas: std::collections::HashMap<String, u64> =
                 std::collections::HashMap::new();
+            let mut last_seen_date = current_local_date();
+            let mut last_wall_ts = chrono::Utc::now().timestamp();
 
             loop {
                 for _ in 0..30 {
@@ -1186,12 +1288,42 @@ pub fn spawn_procs_poller(state: AppState) -> std::thread::JoinHandle<()> {
                             return;
                         }
                     std::thread::sleep(Duration::from_secs(1));
+
+                    let now_wall_ts = chrono::Utc::now().timestamp();
+                    let wall_delta = now_wall_ts - last_wall_ts;
+                    last_wall_ts = now_wall_ts;
+
+                    if wall_delta > WALL_JUMP_WAKE_THRESHOLD_SECS {
+                        crate::logger::log_info(&format!(
+                            "System resume from sleep/hibernate detected (wall jump: {}s); taking immediate SMART snapshot",
+                            wall_delta
+                        ));
+                        poll_smart_cycle(&state);
+                        let new_date = current_local_date();
+                        if new_date != last_seen_date {
+                            crate::logger::log_info(&format!(
+                                "Local midnight rollover detected: {last_seen_date} -> {new_date}; refreshing dashboard & alert counters"
+                            ));
+                            last_seen_date = new_date;
+                        }
+                        refresh_daily_dashboard_state(&state);
+                    }
                 }
 
                 if let Ok(s) = state.lock()
                     && s.should_quit {
                         return;
                     }
+
+                let current_date = current_local_date();
+                if current_date != last_seen_date {
+                    crate::logger::log_info(&format!(
+                        "Local midnight rollover detected: {last_seen_date} -> {current_date}; refreshing dashboard & alert counters"
+                    ));
+                    last_seen_date = current_date;
+                    poll_smart_cycle(&state);
+                    refresh_daily_dashboard_state(&state);
+                }
 
                 let raw_deltas = collector.poll_deltas();
                 for (name, bytes) in raw_deltas {
@@ -1552,5 +1684,61 @@ mod tests {
         assert!(loaded.webhook_spikes);
         assert!(loaded.webhook_health);
         assert!(!loaded.webhook_daily_summary);
+    }
+
+    #[test]
+    fn test_current_local_date_matches_chrono() {
+        assert_eq!(current_local_date(), Local::now().date_naive());
+    }
+
+    #[test]
+    fn test_seconds_until_next_local_midnight_bounds() {
+        let now = Local::now();
+        let secs = seconds_until_next_local_midnight(now);
+        // Must be non-negative and at most 25 hours (DST fall-back transition).
+        assert!((0..=90_000).contains(&secs), "unexpected seconds: {secs}");
+
+        let noon_naive = NaiveDate::from_ymd_opt(2026, 6, 15)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        if let Some(noon) = noon_naive.and_local_timezone(Local).single() {
+            let secs_noon = seconds_until_next_local_midnight(noon);
+            assert_eq!(secs_noon, 12 * 3600);
+        }
+
+        let late_naive = NaiveDate::from_ymd_opt(2026, 6, 15)
+            .unwrap()
+            .and_hms_opt(23, 59, 30)
+            .unwrap();
+        if let Some(late) = late_naive.and_local_timezone(Local).single() {
+            let secs_late = seconds_until_next_local_midnight(late);
+            assert_eq!(secs_late, 30);
+        }
+    }
+
+    #[test]
+    fn test_format_time_until_midnight_formatting() {
+        let noon_naive = NaiveDate::from_ymd_opt(2026, 6, 15)
+            .unwrap()
+            .and_hms_opt(19, 37, 50)
+            .unwrap();
+        if let Some(dt) = noon_naive.and_local_timezone(Local).single() {
+            let formatted = format_time_until_midnight(dt);
+            assert_eq!(formatted, "next daily reset at 00:00 (in 4h 22m)");
+        }
+
+        let almost_naive = NaiveDate::from_ymd_opt(2026, 6, 15)
+            .unwrap()
+            .and_hms_opt(23, 45, 10)
+            .unwrap();
+        if let Some(dt) = almost_naive.and_local_timezone(Local).single() {
+            let formatted = format_time_until_midnight(dt);
+            assert_eq!(formatted, "next daily reset at 00:00 (in 14m)");
+        }
+
+        let live = format_time_until_midnight(Local::now());
+        assert!(live.starts_with("next daily reset at 00:00 (in "));
+        assert!(live.ends_with(')'));
     }
 }
