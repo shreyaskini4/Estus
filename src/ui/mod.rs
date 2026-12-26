@@ -245,11 +245,12 @@ pub struct SsdWatchApp {
     pub _tray: Option<tray_icon::TrayIcon>,
     pub _show_id: Option<tray_icon::menu::MenuId>,
     pub _quit_id: Option<tray_icon::menu::MenuId>,
+    last_visible: bool,
 }
 
 impl SsdWatchApp {
     pub fn new(state: AppState) -> Self {
-        let (threshold, _start_with_win, custom_path, verbose_logging, theme_mode, s_copy) =
+        let (threshold, _start_with_win, custom_path, verbose_logging, theme_mode, s_copy, initial_visible) =
             if let Ok(s) = state.lock() {
                 (
                     s.settings.alert_threshold_gb,
@@ -258,10 +259,11 @@ impl SsdWatchApp {
                     s.settings.verbose_logging,
                     s.settings.theme_mode,
                     s.settings.clone(),
+                    s.show_window,
                 )
             } else {
                 let d = Settings::default();
-                (d.alert_threshold_gb, false, String::new(), false, ThemeMode::default(), d)
+                (d.alert_threshold_gb, false, String::new(), false, ThemeMode::default(), d, true)
             };
 
         // Query actual system state from Windows Task Scheduler rather than solely trusting JSON
@@ -330,6 +332,7 @@ impl SsdWatchApp {
             _tray: None,
             _show_id: None,
             _quit_id: None,
+            last_visible: initial_visible,
         }
     }
 
@@ -447,6 +450,7 @@ impl eframe::App for SsdWatchApp {
         if let (Some(show_id), Some(quit_id)) = (&self._show_id, &self._quit_id) {
             let show = crate::app_core::handle_tray_events(&self.state, show_id, quit_id);
             if show {
+                self.last_visible = true;
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
             }
@@ -470,15 +474,24 @@ impl eframe::App for SsdWatchApp {
             }
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.last_visible = false;
             if let Ok(mut s) = self.state.lock() {
                 s.show_window = false;
             }
         }
 
-        if let Ok(s) = self.state.lock()
-            && s.show_window
-        {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        // Only send ViewportCommand::Visible(true) on hidden -> visible transition
+        let want_visible = self
+            .state
+            .lock()
+            .map(|s| s.show_window)
+            .unwrap_or(self.last_visible);
+        if want_visible != self.last_visible {
+            if want_visible {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            self.last_visible = want_visible;
         }
 
         let Some(snap) = self.take_snapshot() else {

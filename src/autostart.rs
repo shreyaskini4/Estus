@@ -8,11 +8,13 @@ pub struct AutostartStatus {
     pub exists: bool,
     pub enabled: bool,
     pub stored_exe_path: Option<String>,
+    pub stored_arguments: Option<String>,
     pub working_directory: Option<String>,
     pub has_battery_restrictions: bool,
     pub last_run_time: Option<String>,
     pub last_result: Option<String>,
     pub matches_current_exe: bool,
+    pub matches_arguments: bool,
     pub self_heal_error: Option<String>,
 }
 
@@ -90,6 +92,19 @@ pub fn extract_command_from_xml(xml: &str) -> Option<String> {
     }
 }
 
+/// Extracts and XML-unescapes the `<Arguments>` value from Task Scheduler XML output.
+pub fn extract_arguments_from_xml(xml: &str) -> Option<String> {
+    extract_tag_from_xml(xml, "Arguments")
+}
+
+/// Returns `true` iff the trimmed arguments contain `--minimized` as a whitespace-separated token (case-insensitive).
+fn arguments_match_minimized(args: Option<&str>) -> bool {
+    args.is_some_and(|a| {
+        a.split_whitespace()
+            .any(|tok| tok.eq_ignore_ascii_case("--minimized"))
+    })
+}
+
 /// Extracts a field value by prefix from `schtasks /Query /FO LIST /V` output.
 fn extract_field_from_list_output(output: &str, prefix: &str) -> Option<String> {
     for line in output.lines() {
@@ -112,6 +127,24 @@ pub fn extract_command_from_list_output(output: &str) -> Option<String> {
         None
     } else {
         Some(cleaned)
+    }
+}
+
+/// Extracts CLI arguments after the executable path from `schtasks /Query /FO LIST /V` output.
+pub fn extract_arguments_from_list_output(output: &str) -> Option<String> {
+    let raw = extract_field_from_list_output(output, "Task To Run:")?;
+    let trimmed = raw.trim();
+    let args = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        rest[end + 1..].trim()
+    } else {
+        let idx = trimmed.to_ascii_lowercase().find(".exe")?;
+        trimmed[idx + 4..].trim()
+    };
+    if args.is_empty() {
+        None
+    } else {
+        Some(args.to_string())
     }
 }
 
@@ -296,7 +329,7 @@ fn has_battery_restrictions_in_xml(xml: &str) -> bool {
 }
 
 /// Verifies from `schtasks /Query /TN Estus /XML` output that the task exists, is enabled,
-/// and points to `current_exe`.
+/// points to `current_exe`, and includes the `--minimized` argument.
 pub fn is_task_enabled_and_matching(exit_success: bool, xml: &str, current_exe: &str) -> bool {
     if !exit_success {
         return false;
@@ -304,10 +337,10 @@ pub fn is_task_enabled_and_matching(exit_success: bool, xml: &str, current_exe: 
     if !parse_enabled_from_xml(xml) {
         return false;
     }
-    match extract_command_from_xml(xml) {
-        Some(cmd) => paths_match(&cmd, current_exe),
-        None => false,
-    }
+    let cmd_matches =
+        extract_command_from_xml(xml).is_some_and(|cmd| paths_match(&cmd, current_exe));
+    let args_match = arguments_match_minimized(extract_arguments_from_xml(xml).as_deref());
+    cmd_matches && args_match
 }
 
 /// Parses `AutostartStatus` from the outputs of `schtasks /Query /TN Estus /XML` and
@@ -332,6 +365,19 @@ pub fn parse_status_from_outputs(
     .or_else(|| {
         if list_ok {
             extract_command_from_list_output(list_stdout)
+        } else {
+            None
+        }
+    });
+
+    let stored_arguments = if xml_ok {
+        extract_arguments_from_xml(xml_stdout)
+    } else {
+        None
+    }
+    .or_else(|| {
+        if list_ok {
+            extract_arguments_from_list_output(list_stdout)
         } else {
             None
         }
@@ -366,22 +412,25 @@ pub fn parse_status_from_outputs(
     let matches_current_exe = stored_exe_path
         .as_deref()
         .is_some_and(|cmd| paths_match(cmd, current_exe));
+    let matches_arguments = arguments_match_minimized(stored_arguments.as_deref());
 
     AutostartStatus {
         exists,
         enabled,
         stored_exe_path,
+        stored_arguments,
         working_directory,
         has_battery_restrictions,
         last_run_time,
         last_result,
         matches_current_exe,
+        matches_arguments,
         self_heal_error: None,
     }
 }
 
 /// Checks whether the Estus autostart scheduled task is currently registered, enabled,
-/// and points to the current executable.
+/// points to the current executable, and passes `--minimized`.
 pub fn is_enabled() -> bool {
     let Ok(current_exe) = std::env::current_exe() else {
         return false;
@@ -537,7 +586,8 @@ pub fn get_task_command() -> Option<String> {
 }
 
 /// If "Start with Windows" is enabled in settings and the scheduled task is missing, points to a different
-/// exe path, has battery restrictions, or lacks a matching working directory, recreates the task from XML.
+/// exe path, is missing/wrong `--minimized` arguments, has battery restrictions, or lacks a matching
+/// working directory, recreates the task from XML.
 /// Returns `Ok(true)` if the task was updated/created, `Ok(false)` if no change was needed or feature is disabled.
 pub fn sync_task_with_settings(start_with_windows: bool) -> Result<bool> {
     if !start_with_windows {
@@ -554,10 +604,21 @@ pub fn sync_task_with_settings(start_with_windows: bool) -> Result<bool> {
         (Some(_), None) => false,
     };
 
-    if !s.exists || !s.matches_current_exe || s.has_battery_restrictions || working_dir_mismatch {
+    if !s.exists
+        || !s.matches_current_exe
+        || !s.matches_arguments
+        || s.has_battery_restrictions
+        || working_dir_mismatch
+    {
         crate::logger::log_info(&format!(
-            "Autostart task requires sync (exists={}, matches_current_exe={}, has_battery_restrictions={}, working_dir={:?}, expected_dir={:?}); recreating task",
-            s.exists, s.matches_current_exe, s.has_battery_restrictions, s.working_directory, expected_dir
+            "Autostart task requires sync (exists={}, matches_current_exe={}, matches_arguments={}, stored_arguments={:?}, has_battery_restrictions={}, working_dir={:?}, expected_dir={:?}); recreating task",
+            s.exists,
+            s.matches_current_exe,
+            s.matches_arguments,
+            s.stored_arguments,
+            s.has_battery_restrictions,
+            s.working_directory,
+            expected_dir
         ));
         enable()?;
         Ok(true)
@@ -775,6 +836,91 @@ Scheduled Task State:                 Enabled
             &disabled_trigger,
             r"C:\Program Files\Estus\estus.exe"
         ));
+        // Missing <Arguments>
+        let missing_args = xml.replace("      <Arguments>--minimized</Arguments>\n", "");
+        assert!(!is_task_enabled_and_matching(
+            true,
+            &missing_args,
+            r"C:\Program Files\Estus\estus.exe"
+        ));
+        // Wrong <Arguments>
+        let wrong_args = xml.replace(
+            "<Arguments>--minimized</Arguments>",
+            "<Arguments>--background</Arguments>",
+        );
+        assert!(!is_task_enabled_and_matching(
+            true,
+            &wrong_args,
+            r"C:\Program Files\Estus\estus.exe"
+        ));
+    }
+
+    #[test]
+    fn test_extract_arguments_from_xml_and_list() {
+        let xml_ok = r#"<Exec><Command>C:\Estus\estus.exe</Command><Arguments>--minimized</Arguments></Exec>"#;
+        assert_eq!(
+            extract_arguments_from_xml(xml_ok),
+            Some("--minimized".to_string())
+        );
+        let xml_escaped = r#"<Exec><Arguments>--flag=&quot;a&amp;b&quot; --minimized</Arguments></Exec>"#;
+        assert_eq!(
+            extract_arguments_from_xml(xml_escaped),
+            Some(r#"--flag="a&b" --minimized"#.to_string())
+        );
+        let xml_missing = r#"<Exec><Command>C:\Estus\estus.exe</Command></Exec>"#;
+        assert_eq!(extract_arguments_from_xml(xml_missing), None);
+
+        let list_quoted = "Task To Run: \"C:\\Program Files\\Estus\\estus.exe\" --minimized\n";
+        assert_eq!(
+            extract_arguments_from_list_output(list_quoted),
+            Some("--minimized".to_string())
+        );
+        let list_unquoted = "Task To Run: C:\\Estus\\estus.exe --minimized\n";
+        assert_eq!(
+            extract_arguments_from_list_output(list_unquoted),
+            Some("--minimized".to_string())
+        );
+        let list_no_args = "Task To Run: \"C:\\Program Files\\Estus\\estus.exe\"\n";
+        assert_eq!(extract_arguments_from_list_output(list_no_args), None);
+    }
+
+    #[test]
+    fn test_parse_status_from_outputs_arguments_variants() {
+        let base_xml = generate_task_xml(
+            r"C:\Estus\estus.exe",
+            r"C:\Estus",
+            Some(r"PC\user"),
+        );
+
+        // Missing <Arguments>
+        let xml_missing = base_xml.replace("      <Arguments>--minimized</Arguments>\n", "");
+        let list_no_args = "Task To Run: C:\\Estus\\estus.exe\nScheduled Task State: Enabled\n";
+        let s_missing =
+            parse_status_from_outputs(true, &xml_missing, true, list_no_args, r"C:\Estus\estus.exe");
+        assert!(s_missing.exists);
+        assert!(s_missing.matches_current_exe);
+        assert_eq!(s_missing.stored_arguments, None);
+        assert!(!s_missing.matches_arguments);
+
+        // Wrong <Arguments>
+        let xml_wrong = base_xml.replace(
+            "<Arguments>--minimized</Arguments>",
+            "<Arguments>--tray</Arguments>",
+        );
+        let s_wrong =
+            parse_status_from_outputs(true, &xml_wrong, false, "", r"C:\Estus\estus.exe");
+        assert!(s_wrong.exists);
+        assert!(s_wrong.matches_current_exe);
+        assert_eq!(s_wrong.stored_arguments.as_deref(), Some("--tray"));
+        assert!(!s_wrong.matches_arguments);
+
+        // Valid <Arguments>--minimized</Arguments>
+        let s_valid =
+            parse_status_from_outputs(true, &base_xml, false, "", r"C:\Estus\estus.exe");
+        assert!(s_valid.exists);
+        assert!(s_valid.matches_current_exe);
+        assert_eq!(s_valid.stored_arguments.as_deref(), Some("--minimized"));
+        assert!(s_valid.matches_arguments);
     }
 
     #[test]
@@ -796,11 +942,13 @@ Scheduled Task State:                 Enabled
         assert!(s.exists);
         assert!(s.enabled);
         assert_eq!(s.stored_exe_path.as_deref(), Some(r"C:\Estus\estus.exe"));
+        assert_eq!(s.stored_arguments.as_deref(), Some("--minimized"));
         assert_eq!(s.working_directory.as_deref(), Some(r"C:\Estus"));
         assert!(!s.has_battery_restrictions);
         assert_eq!(s.last_run_time.as_deref(), Some("12/25/2026 9:00:00 AM"));
         assert_eq!(s.last_result.as_deref(), Some("0"));
         assert!(s.matches_current_exe);
+        assert!(s.matches_arguments);
         assert!(s.self_heal_error.is_none());
     }
 
@@ -835,6 +983,8 @@ Task To Run:                          D:\Old\estus.exe --minimized
         assert_eq!(s.last_run_time.as_deref(), Some("12/24/2026 8:30:15 PM"));
         assert_eq!(s.last_result.as_deref(), Some("267009"));
         assert!(!s.matches_current_exe);
+        assert_eq!(s.stored_arguments.as_deref(), Some("--minimized"));
+        assert!(s.matches_arguments);
     }
 
     #[test]
@@ -843,7 +993,9 @@ Task To Run:                          D:\Old\estus.exe --minimized
         assert!(!s.exists);
         assert!(!s.enabled);
         assert!(!s.matches_current_exe);
+        assert!(!s.matches_arguments);
         assert!(s.stored_exe_path.is_none());
+        assert!(s.stored_arguments.is_none());
         assert!(s.last_run_time.is_none());
         assert!(s.last_result.is_none());
     }
