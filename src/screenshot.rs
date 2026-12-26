@@ -277,11 +277,13 @@ pub fn build_sample_state() -> AppState {
             exists: true,
             enabled: true,
             stored_exe_path: Some("C:\\Program Files\\Estus\\estus.exe".to_string()),
+            stored_arguments: Some("--minimized".to_string()),
             working_directory: Some("C:\\Program Files\\Estus".to_string()),
             has_battery_restrictions: false,
             last_run_time: Some("2026-12-26 00:10:30".to_string()),
             last_result: Some("0".to_string()),
             matches_current_exe: true,
+            matches_arguments: true,
             self_heal_error: None,
         };
     }
