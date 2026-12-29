@@ -28,27 +28,30 @@ pub const ETW_SESSION_NAME: &str = "EstusTrace";
 /// `Microsoft-Windows-Kernel-File` provider GUID (verified against Windows kernel manifest).
 pub const KERNEL_FILE_PROVIDER_GUID: &str = "edd08927-9cc4-4e65-b970-c2560fb5c289";
 
-/// Keyword bitmasks for `Microsoft-Windows-Kernel-File`.
-pub const KERNEL_FILE_KEYWORD_FILENAME: u64 = 0x10;
-pub const KERNEL_FILE_KEYWORD_FILEIO: u64 = 0x20;
-pub const KERNEL_FILE_KEYWORD_CREATE: u64 = 0x80;
-pub const KERNEL_FILE_KEYWORD_WRITE: u64 = 0x200;
+/// Keyword bitmasks for `Microsoft-Windows-Kernel-File` (re-exported from verified manifest constants).
+pub const KERNEL_FILE_KEYWORD_FILENAME: u64 = crate::etw_session::KERNEL_FILE_KEYWORD_FILENAME;
+pub const KERNEL_FILE_KEYWORD_FILEIO: u64 = crate::etw_session::KERNEL_FILE_KEYWORD_FILEIO;
+pub const KERNEL_FILE_KEYWORD_OP_END: u64 = crate::etw_session::KERNEL_FILE_KEYWORD_OP_END;
+pub const KERNEL_FILE_KEYWORD_CREATE: u64 = crate::etw_session::KERNEL_FILE_KEYWORD_CREATE;
+pub const KERNEL_FILE_KEYWORD_READ: u64 = crate::etw_session::KERNEL_FILE_KEYWORD_READ;
+pub const KERNEL_FILE_KEYWORD_WRITE: u64 = crate::etw_session::KERNEL_FILE_KEYWORD_WRITE;
 
-/// Combined keywords enabled on the provider (FileName | FileIO | Create | Write).
-pub const KERNEL_FILE_KEYWORDS: u64 = KERNEL_FILE_KEYWORD_FILENAME
-    | KERNEL_FILE_KEYWORD_FILEIO
-    | KERNEL_FILE_KEYWORD_CREATE
-    | KERNEL_FILE_KEYWORD_WRITE;
+/// Full verified keyword mask enabling FileName, FileIO, OpEnd, Create, Read, Write,
+/// DeletePath, Rename/SetLinkPath, and CreateNewFile events.
+pub const KERNEL_FILE_KEYWORDS: u64 = crate::etw_session::KERNEL_FILE_KEYWORDS_FULL;
 
 /// Event IDs for `Microsoft-Windows-Kernel-File`.
-pub const EVENT_NAME_CREATE: u16 = 10;
-pub const EVENT_NAME_DELETE: u16 = 11;
-pub const EVENT_CREATE: u16 = 12;
-pub const EVENT_CLOSE: u16 = 14;
+pub const EVENT_NAME_CREATE: u16 = crate::etw_session::EVENT_FILE_NAME_CREATE;
+pub const EVENT_NAME_DELETE: u16 = crate::etw_session::EVENT_FILE_NAME_DELETE;
+pub const EVENT_CREATE: u16 = crate::etw_session::EVENT_FILE_CREATE;
+pub const EVENT_CLEANUP: u16 = crate::etw_session::EVENT_FILE_CLEANUP;
+pub const EVENT_CLOSE: u16 = crate::etw_session::EVENT_FILE_CLOSE;
 /// Note: Event ID 15 is `Read`, Event ID 16 is `Write`.
-pub const EVENT_WRITE: u16 = 16;
-pub const EVENT_CREATE_NEW_FILE: u16 = 30;
-pub const EVENT_FILE_RUNDOWN: u16 = 36;
+pub const EVENT_WRITE: u16 = crate::etw_session::EVENT_FILE_WRITE;
+pub const EVENT_DELETE_PATH: u16 = crate::etw_session::EVENT_FILE_DELETE_PATH;
+pub const EVENT_RENAME_PATH: u16 = crate::etw_session::EVENT_FILE_RENAME_PATH;
+pub const EVENT_CREATE_NEW_FILE: u16 = crate::etw_session::EVENT_FILE_CREATE_NEW_FILE;
+pub const EVENT_FILE_RUNDOWN: u16 = crate::etw_session::EVENT_FILE_RUNDOWN;
 
 /// Maximum folder depth retained after the drive root (e.g. `C:\a\b\c`).
 pub const MAX_FOLDER_DEPTH: usize = 3;
@@ -59,11 +62,6 @@ pub const MAX_FOLDERS_PER_DAY: usize = 200;
 /// Win32 `GetDriveTypeW` return value for local fixed disks.
 #[cfg(windows)]
 const DRIVE_FIXED: u32 = 3;
-
-/// Hard upper bounds on in-memory caches so memory stays small and predictable.
-const MAX_FILE_HANDLE_CACHE: usize = 16_384;
-const MAX_PROCESS_CACHE: usize = 4_096;
-const PROCESS_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Describes the origin of per-process write attribution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,6 +317,7 @@ pub fn classify_process_name(raw_path: &str, proc_name: String) -> String {
 
 /// Normalizes a disk serial number for robust matching against `smartctl` metadata:
 /// trims whitespace, removes spaces and hyphens, and lowercases.
+#[cfg(test)]
 fn normalize_serial(s: &str) -> String {
     s.trim()
         .chars()
@@ -328,6 +327,7 @@ fn normalize_serial(s: &str) -> String {
 }
 
 /// Matches a disk serial number from `IOCTL_STORAGE_QUERY_PROPERTY` to a `DriveInfo.id`.
+#[cfg(test)]
 fn match_serial_to_drive_id(disk_serial: &str, drives: &[DriveInfo]) -> Option<String> {
     let norm_disk = normalize_serial(disk_serial);
     if norm_disk.is_empty() {
@@ -439,253 +439,14 @@ pub fn build_fixed_volume_set() -> HashSet<String> {
     HashSet::new()
 }
 
-#[cfg(windows)]
-fn open_device_metadata_handle(path: &str) -> Option<*mut std::ffi::c_void> {
-    const FILE_SHARE_READ: u32 = 0x0000_0001;
-    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-    const OPEN_EXISTING: u32 = 3;
-    let invalid = -1isize as *mut std::ffi::c_void;
-
-    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: `wide` is null-terminated UTF-16. `dw_desired_access = 0` performs metadata-only queries.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle.is_null() || handle == invalid {
-        None
-    } else {
-        Some(handle)
-    }
-}
-
-/// Queries the physical disk number(s) backing a fixed drive letter (e.g. `\\.\C:`)
-/// via `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` (`0x0056_0000`).
-#[cfg(windows)]
-fn query_volume_disk_numbers(letter: u8) -> Option<Vec<u32>> {
-    const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
-    const ERROR_MORE_DATA: u32 = 234;
-    const HEADER_SIZE: usize = 8; // DWORD NumberOfDiskExtents + 4 bytes padding for LARGE_INTEGER alignment
-    const EXTENT_SIZE: usize = 24; // DWORD DiskNumber + 4 pad + i64 StartingOffset + i64 ExtentLength
-
-    let device_path = format!("\\\\.\\{}:", letter as char);
-    let handle = open_device_metadata_handle(&device_path)?;
-
-    let mut buf = vec![0u64; 128]; // 1024 bytes, 8-byte aligned
-    let mut bytes_returned: u32 = 0;
-
-    // SAFETY: `handle` is valid, `buf` is 8-byte aligned and writable for `buf.len() * 8` bytes.
-    let mut ok = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-            std::ptr::null(),
-            0,
-            buf.as_mut_ptr() as *mut std::ffi::c_void,
-            (buf.len() * 8) as u32,
-            &mut bytes_returned,
-            std::ptr::null_mut(),
-        )
-    };
-
-    if ok == 0 && unsafe { GetLastError() } == ERROR_MORE_DATA {
-        let first_word = (buf[0] & 0xFFFF_FFFF) as usize;
-        let needed_bytes = HEADER_SIZE.saturating_add(first_word.saturating_mul(EXTENT_SIZE)).min(65_536);
-        let needed_u64s = needed_bytes.div_ceil(8).max(128);
-        buf.resize(needed_u64s, 0);
-        bytes_returned = 0;
-        // SAFETY: `buf` is resized and 8-byte aligned.
-        ok = unsafe {
-            DeviceIoControl(
-                handle,
-                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-                std::ptr::null(),
-                0,
-                buf.as_mut_ptr() as *mut std::ffi::c_void,
-                (buf.len() * 8) as u32,
-                &mut bytes_returned,
-                std::ptr::null_mut(),
-            )
-        };
-    }
-
-    // SAFETY: Always close the handle returned by `CreateFileW`.
-    unsafe {
-        CloseHandle(handle);
-    }
-
-    if ok == 0 {
-        return None;
-    }
-
-    let returned = bytes_returned as usize;
-    if returned < HEADER_SIZE {
-        return None;
-    }
-
-    // SAFETY: `buf` is alive for `returned` bytes within `buf.len() * 8`.
-    let bytes = unsafe {
-        std::slice::from_raw_parts(buf.as_ptr() as *const u8, returned.min(buf.len() * 8))
-    };
-    let num_extents = u32::from_ne_bytes(bytes[0..4].try_into().ok()?) as usize;
-    let mut disks = Vec::new();
-    for i in 0..num_extents {
-        let offset = HEADER_SIZE + i * EXTENT_SIZE;
-        if offset + 4 > bytes.len() {
-            break;
-        }
-        let disk_num = u32::from_ne_bytes(bytes[offset..offset + 4].try_into().ok()?);
-        disks.push(disk_num);
-    }
-    Some(disks)
-}
-
-/// Queries a physical drive's serial number (`\\.\PhysicalDrive{N}`)
-/// via `IOCTL_STORAGE_QUERY_PROPERTY` (`0x002D_1400`, `StorageDeviceProperty`).
-#[cfg(windows)]
-fn query_physical_drive_serial(disk_number: u32) -> Option<String> {
-    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
-    const STORAGE_DEVICE_PROPERTY: u32 = 0;
-    const PROPERTY_STANDARD_QUERY: u32 = 0;
-    const SERIAL_OFFSET_POS: usize = 24;
-
-    #[repr(C)]
-    struct StoragePropertyQuery {
-        property_id: u32,
-        query_type: u32,
-        additional_parameters: [u8; 4],
-    }
-
-    let path = format!("\\\\.\\PhysicalDrive{disk_number}");
-    let handle = open_device_metadata_handle(&path)?;
-
-    let query = StoragePropertyQuery {
-        property_id: STORAGE_DEVICE_PROPERTY,
-        query_type: PROPERTY_STANDARD_QUERY,
-        additional_parameters: [0; 4],
-    };
-    let mut out_buf = vec![0u8; 4096];
-    let mut bytes_returned: u32 = 0;
-
-    // SAFETY: `handle` is valid, `query` is initialized `#[repr(C)]`, `out_buf` is writable.
-    let ok = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            (&query as *const StoragePropertyQuery) as *const std::ffi::c_void,
-            std::mem::size_of::<StoragePropertyQuery>() as u32,
-            out_buf.as_mut_ptr() as *mut std::ffi::c_void,
-            out_buf.len() as u32,
-            &mut bytes_returned,
-            std::ptr::null_mut(),
-        )
-    };
-
-    // SAFETY: Always close the handle returned by `CreateFileW`.
-    unsafe {
-        CloseHandle(handle);
-    }
-
-    if ok == 0 {
-        return None;
-    }
-
-    let len = (bytes_returned as usize).min(out_buf.len());
-    if len < SERIAL_OFFSET_POS + 4 {
-        return None;
-    }
-
-    let serial_offset = u32::from_ne_bytes(
-        out_buf[SERIAL_OFFSET_POS..SERIAL_OFFSET_POS + 4]
-            .try_into()
-            .ok()?,
-    ) as usize;
-    if serial_offset == 0 || serial_offset >= len {
-        return None;
-    }
-
-    let slice = &out_buf[serial_offset..len];
-    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    let serial = String::from_utf8_lossy(&slice[..end]).trim().to_string();
-    if serial.is_empty() {
-        None
-    } else {
-        Some(serial)
-    }
-}
-
 /// Builds a map from normalized fixed-volume NT prefixes (e.g. `\Device\HarddiskVolume3`)
 /// to `smartctl` `DriveInfo.id` (or `"multiple"` if the volume spans multiple physical disks).
 ///
-/// Volumes whose physical disk does not match any entry in `drives` are left unmapped.
+/// Uses robust NVMe Identify Controller ASCII serial + `StorageDeviceProperty` serial +
+/// unique model matching so NVMe drives reporting EUI-64/NGUID strings map reliably.
 #[cfg(windows)]
 pub fn build_volume_to_drive_map(drives: &[DriveInfo]) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    if drives.is_empty() {
-        return map;
-    }
-
-    let mut dos_buf = vec![0u16; 1024];
-    let mut serial_cache: HashMap<u32, Option<String>> = HashMap::new();
-
-    for letter in b'A'..=b'Z' {
-        if !is_fixed_drive_letter(letter) {
-            continue;
-        }
-        let drive_label = format!("{}:", letter as char);
-        let Some(nt_volume) = query_dos_device_path(&drive_label, &mut dos_buf) else {
-            continue;
-        };
-        let Some(disks) = query_volume_disk_numbers(letter) else {
-            logger::log_warn(&format!(
-                "Could not query disk extents for fixed volume {drive_label} ({nt_volume})"
-            ));
-            continue;
-        };
-
-        let unique_disks: HashSet<u32> = disks.into_iter().collect();
-        if unique_disks.is_empty() {
-            continue;
-        }
-
-        if unique_disks.len() > 1 {
-            logger::log_info(&format!(
-                "Mapped multi-disk volume {drive_label} ({nt_volume}) -> 'multiple' (disks: {unique_disks:?})"
-            ));
-            map.insert(nt_volume, String::from("multiple"));
-            continue;
-        }
-
-        let Some(&disk_num) = unique_disks.iter().next() else {
-            continue;
-        };
-        let serial_opt = serial_cache
-            .entry(disk_num)
-            .or_insert_with(|| query_physical_drive_serial(disk_num));
-
-        if let Some(serial) = serial_opt.as_deref()
-            && let Some(drive_id) = match_serial_to_drive_id(serial, drives)
-        {
-            logger::log_info(&format!(
-                "Mapped fixed volume {drive_label} ({nt_volume}) -> PhysicalDrive{disk_num} -> drive '{drive_id}'"
-            ));
-            map.insert(nt_volume, drive_id);
-        } else {
-            logger::log_warn(&format!(
-                "Unmapped fixed volume {drive_label} ({nt_volume}) on PhysicalDrive{disk_num} (serial: {:?})",
-                serial_opt
-            ));
-        }
-    }
-
-    map
+    crate::etw_correlate::build_volume_to_drive_map_robust(drives)
 }
 
 #[cfg(not(windows))]
@@ -693,107 +454,26 @@ pub fn build_volume_to_drive_map(_drives: &[DriveInfo]) -> HashMap<String, Strin
     HashMap::new()
 }
 
-/// Lazily caches `PID -> executable_name` mappings using Win32 `QueryFullProcessImageNameW`.
-struct ProcessNameCache {
-    entries: HashMap<u32, (String, Instant)>,
-}
-
-impl ProcessNameCache {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-        }
-    }
-
-    fn resolve(&mut self, pid: u32) -> String {
-        if pid == 0 {
-            return String::from("Idle");
-        }
-        if pid == 4 {
-            return String::from("System");
-        }
-
-        let now = Instant::now();
-        if let Some((name, seen_at)) = self.entries.get(&pid)
-            && now.duration_since(*seen_at) < PROCESS_CACHE_TTL
-        {
-            return name.clone();
-        }
-
-        let name = query_process_image_name(pid).unwrap_or_else(|| format!("pid:{pid}"));
-
-        if self.entries.len() >= MAX_PROCESS_CACHE {
-            self.entries.clear();
-        }
-        self.entries.insert(pid, (name.clone(), now));
-        name
-    }
-}
-
-#[cfg(windows)]
-fn query_process_image_name(pid: u32) -> Option<String> {
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-
-    // SAFETY: Standard Win32 query handle opened with minimal read-only permission.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle.is_null() {
-        return None;
-    }
-
-    let mut buf = vec![0u16; 512];
-    let mut size = buf.len() as u32;
-    // SAFETY: `handle` is valid and non-null, `buf` is writable for `size` UTF-16 code units.
-    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) };
-    // SAFETY: Always close the handle returned by `OpenProcess`.
-    unsafe {
-        CloseHandle(handle);
-    }
-
-    if ok == 0 || size == 0 {
-        return None;
-    }
-
-    let full = String::from_utf16_lossy(&buf[..(size as usize).min(buf.len())]);
-    let exe = full.rsplit('\\').next().unwrap_or(&full);
-    if exe.is_empty() {
-        None
-    } else {
-        Some(exe.to_string())
-    }
-}
-
-#[cfg(not(windows))]
-fn query_process_image_name(_pid: u32) -> Option<String> {
-    None
-}
-
 /// Shared in-memory aggregator updated by the ETW callback thread and drained by `flush_to_db`.
 pub type WindowCulprits = (Option<(String, u64)>, Option<(String, u64)>);
-type FlushedBatch = (
-    HashMap<(String, i64), Vec<(String, u64)>>,
-    HashMap<(String, NaiveDate), Vec<(String, u64)>>,
-);
-
-#[derive(Debug, Clone)]
-struct HandleEntry {
-    volume_prefix: String,
-    folder_path: String,
-    drive_id: Option<String>,
-    is_system_file: bool,
-}
+type ProcFlushMap = HashMap<(Option<String>, i64), Vec<(String, u64)>>;
+type FolderFlushMap = HashMap<(Option<String>, NaiveDate), Vec<(String, u64)>>;
+type FlushedBatch = (ProcFlushMap, FolderFlushMap);
 
 struct EtwAggregator {
     volume_map: HashMap<String, String>,
-    fixed_volumes: HashSet<String>,
+    removable_volumes: HashSet<String>,
     vol_to_drive: HashMap<String, String>,
-    /// `FileObject` pointer -> filtered local fixed-volume handle entry.
-    file_objects: HashMap<u64, HandleEntry>,
-    /// `FileKey` pointer -> filtered local fixed-volume handle entry.
-    file_keys: HashMap<u64, HandleEntry>,
-    /// Pending hourly process writes: `(drive_id, hour_ts_utc, process_name) -> bytes`.
-    pending_process_writes: HashMap<(String, i64, String), u64>,
-    /// Pending daily folder writes: `(drive_id, local_day, folder_path) -> bytes`.
-    pending_folder_writes: HashMap<(String, NaiveDate, String), u64>,
+    /// Bounded LRU `FileObject` / `FileKey` -> normalized handle entry map (200k cap).
+    handles: crate::etw_correlate::FileHandleMap,
+    /// Writes seen before a handle path arrived (30s re-attribution TTL).
+    pending_unresolved: crate::etw_correlate::PendingUnresolvedBuffer,
+    /// Physical disk write aggregator + thread-to-PID map (`Kernel-Disk` + `Kernel-Process`).
+    disk_agg: crate::etw_disk::DiskWriteAggregator,
+    /// Pending hourly process writes: `(Option<drive_id>, hour_ts_utc, process_name) -> bytes`.
+    pending_process_writes: HashMap<(Option<String>, i64, String), u64>,
+    /// Pending daily folder writes: `(Option<drive_id>, local_day, folder_path) -> bytes`.
+    pending_folder_writes: HashMap<(Option<String>, NaiveDate, String), u64>,
     /// Cumulative bytes written per `(pid, drive_id)` for live accuracy verification.
     pid_drive_bytes: HashMap<(u32, String), u64>,
     /// Recent window counters for spike alert culprit attribution.
@@ -801,142 +481,141 @@ struct EtwAggregator {
     window_folder_writes: HashMap<String, u64>,
     /// Last flushed window snapshot so alert checks right after a flush still see culprits.
     last_window_culprits: WindowCulprits,
-    process_cache: ProcessNameCache,
+    /// Identity cache keyed by `(pid, start_time)`, retaining exited processes.
+    process_cache: crate::etw_procs::ProcessIdentityCache,
 }
 
 impl EtwAggregator {
     fn new(
         volume_map: HashMap<String, String>,
-        fixed_volumes: HashSet<String>,
+        removable_volumes: HashSet<String>,
         vol_to_drive: HashMap<String, String>,
+        disk_to_drive: HashMap<u32, String>,
     ) -> Self {
         Self {
             volume_map,
-            fixed_volumes,
+            removable_volumes,
             vol_to_drive,
-            file_objects: HashMap::new(),
-            file_keys: HashMap::new(),
+            handles: crate::etw_correlate::FileHandleMap::with_capacity(
+                crate::etw_correlate::MAX_HANDLE_CACHE_ENTRIES,
+            ),
+            pending_unresolved: crate::etw_correlate::PendingUnresolvedBuffer::new(),
+            disk_agg: crate::etw_disk::DiskWriteAggregator::new(disk_to_drive),
             pending_process_writes: HashMap::new(),
             pending_folder_writes: HashMap::new(),
             pid_drive_bytes: HashMap::new(),
             window_process_writes: HashMap::new(),
             window_folder_writes: HashMap::new(),
             last_window_culprits: (None, None),
-            process_cache: ProcessNameCache::new(),
+            process_cache: crate::etw_procs::ProcessIdentityCache::new(),
         }
     }
 
     fn update_mapping(
         &mut self,
         volume_map: HashMap<String, String>,
-        fixed_volumes: HashSet<String>,
+        removable_volumes: HashSet<String>,
         vol_to_drive: HashMap<String, String>,
+        disk_to_drive: HashMap<u32, String>,
     ) {
         self.volume_map = volume_map;
-        self.fixed_volumes = fixed_volumes;
+        self.removable_volumes = removable_volumes;
         self.vol_to_drive = vol_to_drive;
+        self.disk_agg.update_disk_map(disk_to_drive);
 
-        let fixed = &self.fixed_volumes;
         let v2d = &self.vol_to_drive;
-        self.file_objects.retain(|_, entry| {
-            if !is_local_fixed_volume_path(&entry.volume_prefix, fixed) {
-                return false;
-            }
-            entry.drive_id = map_device_path_to_drive(&entry.volume_prefix, v2d);
-            true
-        });
-        self.file_keys.retain(|_, entry| {
-            if !is_local_fixed_volume_path(&entry.volume_prefix, fixed) {
-                return false;
-            }
-            entry.drive_id = map_device_path_to_drive(&entry.volume_prefix, v2d);
-            true
-        });
+        self.handles
+            .remap_drives(|vol_prefix| map_device_path_to_drive(vol_prefix, v2d));
     }
 
     fn record_path_mapping(&mut self, file_object: u64, file_key: u64, raw_path: &str) {
         if raw_path.is_empty() {
             return;
         }
-        if !is_local_fixed_volume_path(raw_path, &self.fixed_volumes) {
-            self.remove_file_object(file_object);
-            self.remove_file_key(file_key);
+        // Exclude ONLY paths positively known to be non-disk.
+        if crate::etw_correlate::is_definitely_non_disk_path(raw_path, &self.removable_volumes) {
+            crate::etw_diag::record_drop_non_local_path();
+            self.handles.remove(file_object, file_key);
             return;
         }
 
         let trimmed = raw_path.trim().replace('/', "\\");
-        let Some(volume_prefix) = extract_harddisk_volume_prefix(&trimmed).map(str::to_string)
-        else {
-            return;
+        let volume_prefix = extract_harddisk_volume_prefix(&trimmed)
+            .map(str::to_string)
+            .unwrap_or_default();
+        let drive_id = if volume_prefix.is_empty() {
+            None
+        } else {
+            map_device_path_to_drive(&volume_prefix, &self.vol_to_drive)
         };
-        let entry = HandleEntry {
-            drive_id: map_device_path_to_drive(&volume_prefix, &self.vol_to_drive),
-            folder_path: normalize_device_path(raw_path, &self.volume_map),
+        let entry = crate::etw_correlate::HandleEntry {
+            drive_id,
+            folder_path: crate::etw_correlate::normalize_folder_path(raw_path, &self.volume_map),
             is_system_file: is_system_backing_file(raw_path),
             volume_prefix,
         };
 
-        if file_object != 0 {
-            if self.file_objects.len() >= MAX_FILE_HANDLE_CACHE {
-                self.file_objects.clear();
+        self.handles.insert(file_object, file_key, entry.clone());
+
+        // Re-attribute any pending unresolved writes that arrived within the last 30 seconds.
+        let now_secs = Utc::now().timestamp();
+        let reattributed = self
+            .pending_unresolved
+            .resolve_for_handle(file_object, file_key, &entry, now_secs);
+        for pw in reattributed {
+            let proc_name = if entry.is_system_file {
+                String::from("System")
+            } else {
+                pw.process_name
+            };
+            if entry.drive_id.is_some() {
+                crate::etw_diag::record_write_resolved();
+            } else {
+                crate::etw_diag::record_drop_unmapped_volume();
             }
-            self.file_objects.insert(file_object, entry.clone());
+            self.attribute_write_bytes(
+                pw.pid,
+                entry.drive_id.clone(),
+                pw.hour_ts,
+                pw.local_day,
+                proc_name,
+                Some(&entry.folder_path),
+                pw.bytes,
+            );
         }
-        if file_key != 0 {
-            if self.file_keys.len() >= MAX_FILE_HANDLE_CACHE {
-                self.file_keys.clear();
-            }
-            self.file_keys.insert(file_key, entry);
-        }
+        crate::etw_diag::set_cache_stats(
+            self.handles.len() as u64,
+            self.pending_unresolved.len() as u64,
+        );
     }
 
-    fn remove_file_object(&mut self, file_object: u64) {
-        if file_object != 0 {
-            self.file_objects.remove(&file_object);
-        }
+    fn remove_handle(&mut self, file_object: u64, file_key: u64) {
+        self.handles.remove(file_object, file_key);
     }
 
-    fn remove_file_key(&mut self, file_key: u64) {
-        if file_key != 0 {
-            self.file_keys.remove(&file_key);
-        }
-    }
-
-    fn record_write(&mut self, pid: u32, file_object: u64, file_key: u64, bytes: u64) {
+    #[allow(clippy::too_many_arguments)]
+    fn attribute_write_bytes(
+        &mut self,
+        pid: u32,
+        drive_id: Option<String>,
+        hour_ts: i64,
+        local_day: NaiveDate,
+        proc_name: String,
+        folder_path: Option<&str>,
+        bytes: u64,
+    ) {
         if bytes == 0 {
             return;
         }
+        crate::etw_diag::record_attributed_bytes(bytes);
 
-        // Strict disk-only filtering: require a handle mapped to a local fixed volume.
-        let Some(entry) = self
-            .file_objects
-            .get(&file_object)
-            .or_else(|| self.file_keys.get(&file_key))
-            .cloned()
-        else {
-            return;
-        };
-
-        let Some(drive_id) = entry.drive_id else {
-            return;
-        };
-
-        let resolved_proc = self.process_cache.resolve(pid);
-        let proc_name = if entry.is_system_file {
-            classify_process_name("pagefile.sys", resolved_proc)
-        } else {
-            resolved_proc
-        };
-
-        let now_utc = Utc::now();
-        let hour_ts = now_utc.timestamp().div_euclid(3600) * 3600;
-        let local_day = now_utc.with_timezone(&Local).date_naive();
-
-        let pid_counter = self
-            .pid_drive_bytes
-            .entry((pid, drive_id.clone()))
-            .or_insert(0);
-        *pid_counter = pid_counter.saturating_add(bytes);
+        if let Some(ref did) = drive_id {
+            let pid_counter = self
+                .pid_drive_bytes
+                .entry((pid, did.clone()))
+                .or_insert(0);
+            *pid_counter = pid_counter.saturating_add(bytes);
+        }
 
         let proc_counter = self
             .pending_process_writes
@@ -947,21 +626,92 @@ impl EtwAggregator {
         let win_proc = self.window_process_writes.entry(proc_name).or_insert(0);
         *win_proc = win_proc.saturating_add(bytes);
 
-        let folder_counter = self
-            .pending_folder_writes
-            .entry((drive_id, local_day, entry.folder_path.clone()))
-            .or_insert(0);
-        *folder_counter = folder_counter.saturating_add(bytes);
+        if let Some(folder) = folder_path
+            && !folder.is_empty()
+        {
+            let folder_counter = self
+                .pending_folder_writes
+                .entry((drive_id, local_day, folder.to_string()))
+                .or_insert(0);
+            *folder_counter = folder_counter.saturating_add(bytes);
 
-        let win_folder = self
-            .window_folder_writes
-            .entry(entry.folder_path)
-            .or_insert(0);
-        *win_folder = win_folder.saturating_add(bytes);
+            let win_folder = self
+                .window_folder_writes
+                .entry(folder.to_string())
+                .or_insert(0);
+            *win_folder = win_folder.saturating_add(bytes);
+        }
+    }
+
+    fn record_write(&mut self, pid: u32, file_object: u64, file_key: u64, bytes: u64) {
+        if bytes == 0 {
+            crate::etw_diag::record_drop_zero_bytes();
+            return;
+        }
+
+        let now_utc = Utc::now();
+        let now_secs = now_utc.timestamp();
+        let hour_ts = now_secs.div_euclid(3600) * 3600;
+        let local_day = now_utc.with_timezone(&Local).date_naive();
+        let resolved_proc = self.process_cache.resolve(pid, None);
+
+        if let Some(entry) = self.handles.lookup(file_object, file_key) {
+            crate::etw_diag::record_write_resolved();
+            if entry.drive_id.is_none() {
+                // Count as unmapped for Diagnostics, but NEVER drop — record under Unknown drive.
+                crate::etw_diag::record_drop_unmapped_volume();
+            }
+            let proc_name = if entry.is_system_file {
+                String::from("System")
+            } else {
+                resolved_proc
+            };
+            self.attribute_write_bytes(
+                pid,
+                entry.drive_id,
+                hour_ts,
+                local_day,
+                proc_name,
+                Some(&entry.folder_path),
+                bytes,
+            );
+            return;
+        }
+
+        // Unresolved handle name: count it AND buffer for 30s re-attribution so it is never dropped.
+        crate::etw_diag::record_drop_unresolved_name();
+        self.pending_unresolved
+            .push(crate::etw_correlate::PendingWrite {
+                pid,
+                start_time: 0,
+                process_name: resolved_proc,
+                file_object,
+                file_key,
+                bytes,
+                ts_secs: now_secs,
+                hour_ts,
+                local_day,
+            });
     }
 
     fn drain_for_flush(&mut self) -> FlushedBatch {
-        let mut by_drive_hour: HashMap<(String, i64), Vec<(String, u64)>> = HashMap::new();
+        // Expire pending unresolved writes older than 30s into Unknown drive (`drive_id = None`)
+        // so zero write bytes are ever lost.
+        let now_secs = Utc::now().timestamp();
+        let expired = self.pending_unresolved.expire_older_than(now_secs);
+        for pw in expired {
+            self.attribute_write_bytes(
+                pw.pid,
+                None,
+                pw.hour_ts,
+                pw.local_day,
+                pw.process_name,
+                None,
+                pw.bytes,
+            );
+        }
+
+        let mut by_drive_hour: ProcFlushMap = HashMap::new();
         for ((drive_id, hour_ts, proc_name), bytes) in self.pending_process_writes.drain() {
             if bytes > 0 {
                 by_drive_hour
@@ -971,7 +721,7 @@ impl EtwAggregator {
             }
         }
 
-        let mut by_drive_day: HashMap<(String, NaiveDate), Vec<(String, u64)>> = HashMap::new();
+        let mut by_drive_day: FolderFlushMap = HashMap::new();
         for ((drive_id, day, folder), bytes) in self.pending_folder_writes.drain() {
             if bytes > 0 {
                 by_drive_day
@@ -1128,32 +878,56 @@ impl EtwTracker {
         use ferrisetw::trace::UserTrace;
         use ferrisetw::EventRecord;
 
+        let elevated = crate::etw_session::is_process_elevated();
+        if !elevated {
+            let msg = String::from(
+                "ETW unavailable: process is not elevated (run Estus as Administrator to enable ETW write attribution).",
+            );
+            crate::etw_diag::set_last_error(Some(msg.clone()));
+            logger::log_warn(&msg);
+            anyhow::bail!("{msg}");
+        }
+
         stop_stale_session();
 
         let volume_map = build_volume_map();
-        let fixed_volumes = build_fixed_volume_set();
-        let vol_to_drive = build_volume_to_drive_map(drives);
+        let removable_volumes = crate::etw_correlate::build_removable_volume_set();
+        let vol_to_drive = crate::etw_correlate::build_volume_to_drive_map_robust(drives);
+        let disk_to_drive = crate::etw_correlate::build_disk_number_to_drive_map(drives);
         let aggregator = Arc::new(Mutex::new(EtwAggregator::new(
             volume_map,
-            fixed_volumes,
+            removable_volumes,
             vol_to_drive,
+            disk_to_drive,
         )));
         let active = Arc::new(AtomicBool::new(false));
 
-        let agg_cb = Arc::clone(&aggregator);
-        let provider = Provider::by_guid(KERNEL_FILE_PROVIDER_GUID)
-            .any(KERNEL_FILE_KEYWORDS)
+        // 1. Microsoft-Windows-Kernel-File (logical file writes + handle correlation + rundown)
+        let agg_file = Arc::clone(&aggregator);
+        let file_provider = Provider::by_guid(crate::etw_session::KERNEL_FILE_PROVIDER_GUID)
+            .any(crate::etw_session::KERNEL_FILE_KEYWORDS_FULL)
+            .level(crate::etw_session::TRACE_LEVEL_INFORMATION)
             .add_callback(move |record: &EventRecord, schema_locator: &SchemaLocator| {
                 let event_id = record.event_id();
+                crate::etw_diag::record_event("Kernel-File", event_id);
                 match event_id {
                     EVENT_WRITE
                     | EVENT_CREATE
                     | EVENT_CREATE_NEW_FILE
                     | EVENT_NAME_CREATE
                     | EVENT_NAME_DELETE
+                    | EVENT_CLEANUP
                     | EVENT_CLOSE
+                    | EVENT_DELETE_PATH
+                    | EVENT_RENAME_PATH
                     | EVENT_FILE_RUNDOWN => {}
                     _ => return,
+                }
+
+                if event_id == EVENT_WRITE {
+                    crate::etw_diag::record_write_seen();
+                } else if event_id == EVENT_FILE_RUNDOWN {
+                    crate::etw_diag::set_last_rundown_ts(Utc::now().timestamp());
                 }
 
                 let Ok(schema) = schema_locator.event_schema(record) else {
@@ -1170,48 +944,48 @@ impl EtwTracker {
                             .or_else(|_| parser.try_parse::<u32>("TransferSize").map(u64::from))
                             .or_else(|_| parser.try_parse::<u64>("TransferSize"))
                             .unwrap_or(0);
-                        if io_size == 0 {
-                            return;
-                        }
                         let file_object: u64 = parser.try_parse("FileObject").unwrap_or(0);
                         let file_key: u64 = parser.try_parse("FileKey").unwrap_or(0);
                         let pid = record.process_id();
-                        if let Ok(mut guard) = agg_cb.lock() {
+                        if let Ok(mut guard) = agg_file.lock() {
                             guard.record_write(pid, file_object, file_key, io_size);
                         }
                     }
-                    EVENT_CREATE | EVENT_CREATE_NEW_FILE => {
+                    EVENT_CREATE | EVENT_CREATE_NEW_FILE | EVENT_RENAME_PATH => {
                         let file_object: u64 = parser.try_parse("FileObject").unwrap_or(0);
                         let file_key: u64 = parser.try_parse("FileKey").unwrap_or(0);
                         let path: String = parser
                             .try_parse("OpenPath")
                             .or_else(|_| parser.try_parse("FileName"))
+                            .or_else(|_| parser.try_parse("NewName"))
                             .unwrap_or_default();
                         if !path.is_empty()
-                            && let Ok(mut guard) = agg_cb.lock()
+                            && let Ok(mut guard) = agg_file.lock()
                         {
                             guard.record_path_mapping(file_object, file_key, &path);
                         }
                     }
                     EVENT_NAME_CREATE | EVENT_FILE_RUNDOWN => {
                         let file_key: u64 = parser.try_parse("FileKey").unwrap_or(0);
+                        let file_object: u64 = parser.try_parse("FileObject").unwrap_or(0);
                         let path: String = parser.try_parse("FileName").unwrap_or_default();
                         if !path.is_empty()
-                            && let Ok(mut guard) = agg_cb.lock()
+                            && let Ok(mut guard) = agg_file.lock()
                         {
-                            guard.record_path_mapping(0, file_key, &path);
+                            guard.record_path_mapping(file_object, file_key, &path);
                         }
                     }
-                    EVENT_NAME_DELETE => {
+                    EVENT_NAME_DELETE | EVENT_DELETE_PATH => {
                         let file_key: u64 = parser.try_parse("FileKey").unwrap_or(0);
-                        if let Ok(mut guard) = agg_cb.lock() {
-                            guard.remove_file_key(file_key);
+                        let file_object: u64 = parser.try_parse("FileObject").unwrap_or(0);
+                        if let Ok(mut guard) = agg_file.lock() {
+                            guard.remove_handle(file_object, file_key);
                         }
                     }
-                    EVENT_CLOSE => {
+                    EVENT_CLOSE | EVENT_CLEANUP => {
                         let file_object: u64 = parser.try_parse("FileObject").unwrap_or(0);
-                        if let Ok(mut guard) = agg_cb.lock() {
-                            guard.remove_file_object(file_object);
+                        if let Ok(mut guard) = agg_file.lock() {
+                            guard.remove_handle(file_object, 0);
                         }
                     }
                     _ => {}
@@ -1219,26 +993,208 @@ impl EtwTracker {
             })
             .build();
 
+        // 2. Microsoft-Windows-Kernel-Disk (physical writes per DiskNumber, path-independent)
+        let agg_disk = Arc::clone(&aggregator);
+        let disk_provider = Provider::by_guid(crate::etw_session::KERNEL_DISK_PROVIDER_GUID)
+            .any(crate::etw_session::KERNEL_DISK_KEYWORDS_ALL)
+            .level(crate::etw_session::TRACE_LEVEL_INFORMATION)
+            .add_callback(move |record: &EventRecord, schema_locator: &SchemaLocator| {
+                let event_id = record.event_id();
+                crate::etw_diag::record_event("Kernel-Disk", event_id);
+                if event_id != crate::etw_session::EVENT_DISK_WRITE {
+                    return;
+                }
+                let Ok(schema) = schema_locator.event_schema(record) else {
+                    return;
+                };
+                let parser = Parser::create(record, &schema);
+                let disk_num: u32 = parser
+                    .try_parse::<u32>("DiskNumber")
+                    .or_else(|_| parser.try_parse::<u64>("DiskNumber").map(|v| v as u32))
+                    .unwrap_or(u32::MAX);
+                if disk_num == u32::MAX {
+                    return;
+                }
+                let transfer_size: u64 = parser
+                    .try_parse::<u32>("TransferSize")
+                    .map(u64::from)
+                    .or_else(|_| parser.try_parse::<u64>("TransferSize"))
+                    .unwrap_or(0);
+                if transfer_size == 0 {
+                    return;
+                }
+                let issuing_tid: Option<u32> = parser
+                    .try_parse::<u32>("IssuingThreadId")
+                    .ok()
+                    .or_else(|| {
+                        parser
+                            .try_parse::<u64>("IssuingThreadId")
+                            .ok()
+                            .map(|v| v as u32)
+                    });
+                let header_pid = record.process_id();
+                let today = Local::now().date_naive();
+                crate::etw_diag::record_disk_write(transfer_size);
+                if let Ok(mut guard) = agg_disk.lock() {
+                    guard.disk_agg.record_disk_write(
+                        disk_num,
+                        transfer_size,
+                        issuing_tid,
+                        header_pid,
+                        today,
+                    );
+                }
+            })
+            .build();
+
+        // 3. Microsoft-Windows-Kernel-Process (process/thread lifecycle for identity & IssuingThreadId)
+        let agg_proc = Arc::clone(&aggregator);
+        let proc_provider = Provider::by_guid(crate::etw_session::KERNEL_PROCESS_PROVIDER_GUID)
+            .any(crate::etw_session::KERNEL_PROCESS_KEYWORDS)
+            .level(crate::etw_session::TRACE_LEVEL_INFORMATION)
+            .add_callback(move |record: &EventRecord, schema_locator: &SchemaLocator| {
+                let event_id = record.event_id();
+                crate::etw_diag::record_event("Kernel-Process", event_id);
+                let Ok(schema) = schema_locator.event_schema(record) else {
+                    return;
+                };
+                let parser = Parser::create(record, &schema);
+                match event_id {
+                    crate::etw_session::EVENT_PROCESS_START
+                    | crate::etw_session::EVENT_PROCESS_RUNDOWN => {
+                        let pid: u32 = parser
+                            .try_parse::<u32>("ProcessID")
+                            .or_else(|_| parser.try_parse::<u32>("ProcessId"))
+                            .unwrap_or_else(|_| record.process_id());
+                        let start_time: u64 = parser.try_parse::<u64>("CreateTime").unwrap_or(0);
+                        let image_name: String = parser
+                            .try_parse("ImageName")
+                            .or_else(|_| parser.try_parse("ImageFileName"))
+                            .unwrap_or_default();
+                        if !image_name.is_empty()
+                            && let Ok(mut guard) = agg_proc.lock()
+                        {
+                            guard
+                                .process_cache
+                                .record_process_start(pid, start_time, &image_name);
+                        }
+                    }
+                    crate::etw_session::EVENT_PROCESS_STOP => {
+                        let pid: u32 = parser
+                            .try_parse::<u32>("ProcessID")
+                            .or_else(|_| parser.try_parse::<u32>("ProcessId"))
+                            .unwrap_or_else(|_| record.process_id());
+                        let start_time: u64 = parser.try_parse::<u64>("CreateTime").unwrap_or(0);
+                        if let Ok(mut guard) = agg_proc.lock() {
+                            guard.process_cache.mark_process_exited(pid, start_time);
+                            guard.disk_agg.record_process_stop(pid);
+                        }
+                    }
+                    crate::etw_session::EVENT_THREAD_START => {
+                        let pid: u32 = parser
+                            .try_parse::<u32>("ProcessID")
+                            .or_else(|_| parser.try_parse::<u32>("ProcessId"))
+                            .unwrap_or_else(|_| record.process_id());
+                        let tid: u32 = parser
+                            .try_parse::<u32>("ThreadID")
+                            .or_else(|_| parser.try_parse::<u32>("ThreadId"))
+                            .unwrap_or_else(|_| record.thread_id());
+                        if tid != 0
+                            && let Ok(mut guard) = agg_proc.lock()
+                        {
+                            guard.disk_agg.record_thread_start(tid, pid);
+                        }
+                    }
+                    crate::etw_session::EVENT_THREAD_STOP => {
+                        let tid: u32 = parser
+                            .try_parse::<u32>("ThreadID")
+                            .or_else(|_| parser.try_parse::<u32>("ThreadId"))
+                            .unwrap_or_else(|_| record.thread_id());
+                        if tid != 0
+                            && let Ok(mut guard) = agg_proc.lock()
+                        {
+                            guard.disk_agg.record_thread_stop(tid);
+                        }
+                    }
+                    _ => {}
+                }
+            })
+            .build();
+
+        let props = crate::etw_session::recommended_trace_properties();
         let trace = UserTrace::new()
             .named(String::from(ETW_SESSION_NAME))
-            .enable(provider)
+            .set_trace_properties(props)
+            .enable(file_provider)
+            .enable(disk_provider)
+            .enable(proc_provider)
             .start_and_process()
             .map_err(|e| {
                 let msg = format_etw_start_error(&e);
+                crate::etw_diag::set_last_error(Some(msg.clone()));
                 logger::log_error(&msg);
                 anyhow::anyhow!("{msg}")
             })?;
 
+        crate::etw_diag::set_last_error(None);
         active.store(true, Ordering::SeqCst);
+
+        // Verify session is genuinely registered in `logman query -ets` and trigger initial rundown.
+        let in_logman = crate::etw_session::verify_session_in_logman(ETW_SESSION_NAME);
+        if !in_logman {
+            let msg = format!(
+                "ETW session '{ETW_SESSION_NAME}' started but was not listed in `logman query -ets`"
+            );
+            crate::etw_diag::set_last_error(Some(msg.clone()));
+            logger::log_warn(&msg);
+        }
+        crate::etw_session::trigger_all_rundowns(ETW_SESSION_NAME);
+
+        // Background maintenance thread: polls lost buffers/events every 15s and triggers
+        // Kernel-File + Kernel-Process rundowns every 10 minutes.
+        let active_worker = Arc::clone(&active);
+        let agg_worker = Arc::clone(&aggregator);
+        let worker = std::thread::Builder::new()
+            .name("estus-etw-maintenance".to_string())
+            .spawn(move || {
+                let mut rundown_sched =
+                    crate::etw_session::RundownScheduler::new(crate::etw_session::RUNDOWN_INTERVAL);
+                rundown_sched.mark_ran(Instant::now());
+                while active_worker.load(Ordering::SeqCst) {
+                    for _ in 0..15 {
+                        if !active_worker.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    if !active_worker.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let _ = crate::etw_session::query_session_stats(ETW_SESSION_NAME);
+                    if let Ok(guard) = agg_worker.lock() {
+                        crate::etw_diag::set_cache_stats(
+                            guard.handles.len() as u64,
+                            guard.pending_unresolved.len() as u64,
+                        );
+                    }
+                    let now = Instant::now();
+                    if rundown_sched.should_run(now) {
+                        crate::etw_session::trigger_all_rundowns(ETW_SESSION_NAME);
+                        rundown_sched.mark_ran(now);
+                    }
+                }
+            })
+            .ok();
+
         logger::log_info(&format!(
-            "Started ETW session '{ETW_SESSION_NAME}' for Microsoft-Windows-Kernel-File ({KERNEL_FILE_PROVIDER_GUID})"
+            "Started ETW session '{ETW_SESSION_NAME}' (Kernel-File + Kernel-Disk + Kernel-Process; keywords={KERNEL_FILE_KEYWORDS:#x}, 64KBx64-128 buffers, 1s flush, logman_ok={in_logman})"
         ));
 
         Ok(Self {
             aggregator,
             active,
             trace: Some(trace),
-            _worker: None,
+            _worker: worker,
         })
     }
 
@@ -1247,14 +1203,24 @@ impl EtwTracker {
         anyhow::bail!("ETW tracking is only supported on Windows")
     }
 
-    /// Rebuilds the local fixed-volume and physical-disk serial mapping when drives change.
+    /// Rebuilds the local volume and physical-disk serial mapping when drives change.
     pub fn update_drive_mapping(&self, drives: &[DriveInfo]) {
         let volume_map = build_volume_map();
-        let fixed_volumes = build_fixed_volume_set();
-        let vol_to_drive = build_volume_to_drive_map(drives);
+        let removable_volumes = crate::etw_correlate::build_removable_volume_set();
+        let vol_to_drive = crate::etw_correlate::build_volume_to_drive_map_robust(drives);
+        let disk_to_drive = crate::etw_correlate::build_disk_number_to_drive_map(drives);
         if let Ok(mut guard) = self.aggregator.lock() {
-            guard.update_mapping(volume_map, fixed_volumes, vol_to_drive);
+            guard.update_mapping(volume_map, removable_volumes, vol_to_drive, disk_to_drive);
         }
+    }
+
+    /// Returns today's physical ETW bytes written per drive (from `Microsoft-Windows-Kernel-Disk`).
+    pub fn physical_bytes_today(&self) -> HashMap<String, u64> {
+        let today = Local::now().date_naive();
+        self.aggregator
+            .lock()
+            .map(|g| g.disk_agg.physical_bytes_today(today))
+            .unwrap_or_default()
     }
 
     /// Returns cumulative ETW bytes written by `pid`, keyed by `drive_id`.
@@ -1286,37 +1252,62 @@ impl EtwTracker {
     ///
     /// Releases the aggregator mutex before performing any database writes.
     pub fn flush_to_db(&self, conn: &Connection) -> Result<()> {
-        let (by_drive_hour, by_drive_day) = {
+        let (by_drive_hour, by_drive_day, cache_size, pending_size) = {
             let mut guard = self
                 .aggregator
                 .lock()
                 .map_err(|_| anyhow::anyhow!("ETW aggregator mutex poisoned"))?;
-            guard.drain_for_flush()
+            let (h, d) = guard.drain_for_flush();
+            (
+                h,
+                d,
+                guard.handles.len() as u64,
+                guard.pending_unresolved.len() as u64,
+            )
         };
+        crate::etw_diag::set_cache_stats(cache_size, pending_size);
+
+        let mut total_proc_rows: u64 = 0;
+        let mut null_proc_rows: u64 = 0;
+        let mut total_folder_rows: u64 = 0;
 
         for ((drive_id, hour_ts), entries) in by_drive_hour {
             if !entries.is_empty() {
-                crate::db::upsert_process_writes_hourly(
+                let is_null = drive_id.is_none();
+                let inserted = crate::db::upsert_process_writes_hourly_counted(
                     conn,
-                    Some(&drive_id),
+                    drive_id.as_deref(),
                     hour_ts,
                     "etw",
                     &entries,
-                )?;
+                )? as u64;
+                total_proc_rows = total_proc_rows.saturating_add(inserted);
+                if is_null {
+                    null_proc_rows = null_proc_rows.saturating_add(inserted);
+                }
             }
         }
 
         for ((drive_id, day), entries) in by_drive_day {
             let top = top_n_folders(&entries, MAX_FOLDERS_PER_DAY);
             if !top.is_empty() {
+                total_folder_rows = total_folder_rows.saturating_add(top.len() as u64);
                 crate::db::upsert_folder_writes_daily_for_drive(
                     conn,
-                    Some(&drive_id),
+                    drive_id.as_deref(),
                     day,
                     &top,
                     MAX_FOLDERS_PER_DAY,
                 )?;
             }
+        }
+
+        let total_rows = total_proc_rows.saturating_add(total_folder_rows);
+        if total_rows > 0 {
+            crate::etw_diag::record_rows_flushed(total_rows, null_proc_rows);
+            logger::log_info(&format!(
+                "ETW flush: {total_proc_rows} process_writes_hourly rows ({null_proc_rows} with drive_id=NULL), {total_folder_rows} folder rows, handle_cache={cache_size}, pending_unresolved={pending_size}"
+            ));
         }
 
         Ok(())
@@ -1357,35 +1348,6 @@ impl Drop for EtwTracker {
 unsafe extern "system" {
     fn QueryDosDeviceW(lp_device_name: *const u16, lp_target_path: *mut u16, ucch_max: u32) -> u32;
     fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
-    fn CreateFileW(
-        lp_file_name: *const u16,
-        dw_desired_access: u32,
-        dw_share_mode: u32,
-        lp_security_attributes: *const std::ffi::c_void,
-        dw_creation_disposition: u32,
-        dw_flags_and_attributes: u32,
-        h_template_file: *mut std::ffi::c_void,
-    ) -> *mut std::ffi::c_void;
-    fn DeviceIoControl(
-        h_device: *mut std::ffi::c_void,
-        dw_io_control_code: u32,
-        lp_in_buffer: *const std::ffi::c_void,
-        n_in_buffer_size: u32,
-        lp_out_buffer: *mut std::ffi::c_void,
-        n_out_buffer_size: u32,
-        lp_bytes_returned: *mut u32,
-        lp_overlapped: *mut std::ffi::c_void,
-    ) -> i32;
-    fn GetLastError() -> u32;
-    fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32)
-        -> *mut std::ffi::c_void;
-    fn QueryFullProcessImageNameW(
-        h_process: *mut std::ffi::c_void,
-        dw_flags: u32,
-        lp_exe_name: *mut u16,
-        lpdw_size: *mut u32,
-    ) -> i32;
-    fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
 }
 
 #[cfg(test)]

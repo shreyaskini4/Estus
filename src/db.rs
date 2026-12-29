@@ -838,19 +838,23 @@ pub fn all_snapshots(
     Ok(result)
 }
 
-/// Batch-upserts hourly process write bytes, truncating `hour_ts` to start of the hour UTC.
-pub fn upsert_process_writes_hourly(
+/// Batch-upserts hourly process write bytes, truncating `hour_ts` to start of the hour UTC,
+/// and returns the exact number of rows inserted/updated.
+///
+/// `drive_id = None` stores SQL `NULL` cleanly and never skips rows.
+pub fn upsert_process_writes_hourly_counted(
     conn: &Connection,
     drive_id: Option<&str>,
     hour_ts: i64,
     source: &str,
     entries: &[(String, u64)],
-) -> Result<()> {
+) -> Result<usize> {
     if entries.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let aligned_hour = hour_ts.div_euclid(3600) * 3600;
     let tx = conn.unchecked_transaction()?;
+    let mut affected = 0usize;
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO process_writes_hourly (drive_id, hour_ts, process_name, bytes, source)
@@ -859,7 +863,7 @@ pub fn upsert_process_writes_hourly(
              DO UPDATE SET bytes = bytes + excluded.bytes",
         )?;
         for (proc_name, bytes) in entries {
-            stmt.execute(params![
+            affected += stmt.execute(params![
                 drive_id,
                 aligned_hour,
                 proc_name,
@@ -869,6 +873,18 @@ pub fn upsert_process_writes_hourly(
         }
     }
     tx.commit()?;
+    Ok(affected)
+}
+
+/// Batch-upserts hourly process write bytes, truncating `hour_ts` to start of the hour UTC.
+pub fn upsert_process_writes_hourly(
+    conn: &Connection,
+    drive_id: Option<&str>,
+    hour_ts: i64,
+    source: &str,
+    entries: &[(String, u64)],
+) -> Result<()> {
+    upsert_process_writes_hourly_counted(conn, drive_id, hour_ts, source, entries)?;
     Ok(())
 }
 
@@ -1185,8 +1201,9 @@ pub fn top_processes_for_drive(
          LIMIT ?4",
     )?;
     let rows = stmt.query_map(params![since_ts, drive_id, source, limit], |row| {
+        let drive = row.get::<_, Option<String>>(0)?.filter(|s| !s.is_empty());
         Ok((
-            row.get::<_, Option<String>>(0)?,
+            drive,
             row.get::<_, String>(1)?,
             row.get::<_, i64>(2)?.max(0) as u64,
         ))
@@ -1202,7 +1219,7 @@ pub fn top_processes_for_drive(
 /// ordered descending by total bytes written.
 ///
 /// When `drive_id` is `Some(id)`, matches strictly `drive_id = id` (never mixing other drives or NULL rows).
-/// When `drive_id` is `None`, rows remain grouped by `(drive_id, folder_path)`.
+/// When `drive_id` is `None`, rows remain grouped by `(drive_id, folder_path)` and include NULL/empty rows as `None`.
 pub fn top_folders_for_drive(
     conn: &Connection,
     drive_id: Option<&str>,
@@ -1223,11 +1240,75 @@ pub fn top_folders_for_drive(
          LIMIT ?3",
     )?;
     let rows = stmt.query_map(params![since_str, drive_id, limit], |row| {
+        let drive = row.get::<_, Option<String>>(0)?.filter(|s| !s.is_empty());
         Ok((
-            row.get::<_, Option<String>>(0)?,
+            drive,
             row.get::<_, String>(1)?,
             row.get::<_, i64>(2)?.max(0) as u64,
         ))
+    })?;
+    let mut result = Vec::new();
+    for row in rows {
+        result.push(row?);
+    }
+    Ok(result)
+}
+
+/// Returns top processes where `drive_id IS NULL OR drive_id = ''` since `since_ts`,
+/// optionally filtered by `source`, ordered descending by total bytes written.
+pub fn unknown_drive_processes(
+    conn: &Connection,
+    since_ts: i64,
+    source: Option<&str>,
+    limit: usize,
+) -> Result<Vec<(String, u64)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit_i64 = limit.min(i64::MAX as usize) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT process_name, SUM(bytes) AS total
+         FROM process_writes_hourly
+         WHERE hour_ts >= ?1
+           AND (drive_id IS NULL OR drive_id = '')
+           AND (?2 IS NULL OR source = ?2)
+         GROUP BY process_name
+         ORDER BY total DESC, process_name ASC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![since_ts, source, limit_i64], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+    })?;
+    let mut result = Vec::new();
+    for row in rows {
+        result.push(row?);
+    }
+    Ok(result)
+}
+
+/// Returns top folders where `drive_id IS NULL OR drive_id = ''` since `since_day` (inclusive),
+/// ordered descending by total bytes written.
+pub fn unknown_drive_folders(
+    conn: &Connection,
+    since_day: NaiveDate,
+    limit: usize,
+) -> Result<Vec<(String, u64)>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let since_str = since_day.format("%Y-%m-%d").to_string();
+    let limit_i64 = limit.min(i64::MAX as usize) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT folder_path, SUM(bytes) AS total
+         FROM folder_writes_daily
+         WHERE day >= ?1
+           AND (drive_id IS NULL OR drive_id = '')
+         GROUP BY folder_path
+         ORDER BY total DESC, folder_path ASC
+         LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![since_str, limit_i64], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
     })?;
     let mut result = Vec::new();
     for row in rows {
@@ -3507,6 +3588,138 @@ mod tests {
         assert_eq!(detail_all.top_folders[0], ("C:\\legacy".to_string(), 8000));
         assert_eq!(detail_all.top_folders[1], ("D:\\only_b".to_string(), 5000));
         assert_eq!(detail_all.top_folders[2], ("C:\\shared".to_string(), 4000));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_null_drive_rows_visible_in_all_drives_and_unknown_helpers() -> Result<()> {
+        let conn = create_test_db();
+        let today = chrono::Local::now().date_naive();
+        let hour_ts = (chrono::Utc::now().timestamp() / 3600) * 3600;
+
+        // Empty batch returns 0.
+        assert_eq!(
+            upsert_process_writes_hourly_counted(&conn, None, hour_ts, "etw", &[])?,
+            0
+        );
+
+        // Insert NULL-drive process rows and verify exact counted return.
+        let inserted_null = upsert_process_writes_hourly_counted(
+            &conn,
+            None,
+            hour_ts,
+            "etw",
+            &[("unknown_a.exe".into(), 1000), ("unknown_b.exe".into(), 500)],
+        )?;
+        assert_eq!(inserted_null, 2);
+
+        // Update one existing NULL-drive row and verify exact count.
+        let updated_null = upsert_process_writes_hourly_counted(
+            &conn,
+            None,
+            hour_ts,
+            "etw",
+            &[("unknown_a.exe".into(), 250)],
+        )?;
+        assert_eq!(updated_null, 1);
+
+        // Insert an empty-string drive_id row on a different source to verify NULL/'' normalization.
+        let inserted_empty = upsert_process_writes_hourly_counted(
+            &conn,
+            Some(""),
+            hour_ts,
+            "sysinfo",
+            &[("empty_drive.exe".into(), 700)],
+        )?;
+        assert_eq!(inserted_empty, 1);
+
+        // Insert drive_a process row.
+        let inserted_a = upsert_process_writes_hourly_counted(
+            &conn,
+            Some("drive_a"),
+            hour_ts,
+            "etw",
+            &[("known_a.exe".into(), 2000)],
+        )?;
+        assert_eq!(inserted_a, 1);
+
+        // top_processes_for_drive(None, ...) must return both NULL/'' and drive_a rows.
+        let all_procs = top_processes_for_drive(&conn, None, hour_ts, None, 10)?;
+        assert_eq!(
+            all_procs,
+            vec![
+                (Some("drive_a".to_string()), "known_a.exe".to_string(), 2000),
+                (None, "unknown_a.exe".to_string(), 1250),
+                (None, "empty_drive.exe".to_string(), 700),
+                (None, "unknown_b.exe".to_string(), 500),
+            ]
+        );
+
+        // unknown_drive_processes returns ONLY NULL/'' rows (respecting source filter).
+        let unk_procs_all = unknown_drive_processes(&conn, hour_ts, None, 10)?;
+        assert_eq!(
+            unk_procs_all,
+            vec![
+                ("unknown_a.exe".to_string(), 1250),
+                ("empty_drive.exe".to_string(), 700),
+                ("unknown_b.exe".to_string(), 500),
+            ]
+        );
+        let unk_procs_etw = unknown_drive_processes(&conn, hour_ts, Some("etw"), 10)?;
+        assert_eq!(
+            unk_procs_etw,
+            vec![
+                ("unknown_a.exe".to_string(), 1250),
+                ("unknown_b.exe".to_string(), 500),
+            ]
+        );
+        assert!(unknown_drive_processes(&conn, hour_ts, None, 0)?.is_empty());
+
+        // Insert NULL-drive, empty-string-drive, and drive_a folder rows.
+        upsert_folder_writes_daily_for_drive(
+            &conn,
+            None,
+            today,
+            &[("C:\\Unmapped".into(), 3000)],
+            10,
+        )?;
+        upsert_folder_writes_daily_for_drive(
+            &conn,
+            Some(""),
+            today,
+            &[("D:\\EmptyId".into(), 1500)],
+            10,
+        )?;
+        upsert_folder_writes_daily_for_drive(
+            &conn,
+            Some("drive_a"),
+            today,
+            &[("C:\\DriveA".into(), 4000)],
+            10,
+        )?;
+
+        // top_folders_for_drive(None, ...) returns both NULL/'' and drive_a rows.
+        let all_folders = top_folders_for_drive(&conn, None, today, 10)?;
+        assert_eq!(
+            all_folders,
+            vec![
+                (Some("drive_a".to_string()), "C:\\DriveA".to_string(), 4000),
+                (None, "C:\\Unmapped".to_string(), 3000),
+                (None, "D:\\EmptyId".to_string(), 1500),
+            ]
+        );
+
+        // unknown_drive_folders returns ONLY NULL/'' rows.
+        let unk_folders = unknown_drive_folders(&conn, today, 10)?;
+        assert_eq!(
+            unk_folders,
+            vec![
+                ("C:\\Unmapped".to_string(), 3000),
+                ("D:\\EmptyId".to_string(), 1500),
+            ]
+        );
+        assert!(unknown_drive_folders(&conn, today, 0)?.is_empty());
 
         Ok(())
     }

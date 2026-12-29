@@ -200,6 +200,7 @@ pub struct SharedState {
     pub all_folders_30d: Vec<(Option<String>, String, u64)>,
     pub per_drive_coverage: std::collections::HashMap<String, f64>,
     pub per_drive_unattributed_bytes: std::collections::HashMap<String, u64>,
+    pub per_drive_physical_etw_bytes: std::collections::HashMap<String, u64>,
     pub per_drive_hourly_writes: std::collections::HashMap<String, Vec<crate::db::HourlyWrites>>,
     pub per_drive_temperature_history:
         std::collections::HashMap<String, Vec<crate::db::TemperaturePoint>>,
@@ -220,6 +221,7 @@ pub struct SharedState {
     pub unack_critical: u32,
     pub write_source: crate::etw::WriteSource,
     pub etw_fallback_reason: Option<String>,
+    pub etw_stalled: bool,
     pub available_update: Option<crate::update_check::UpdateInfo>,
     pub latest_ssd_delta_bytes: Option<u64>,
     pub settings: Settings,
@@ -261,6 +263,7 @@ impl SharedState {
             all_folders_30d: Vec::new(),
             per_drive_coverage: std::collections::HashMap::new(),
             per_drive_unattributed_bytes: std::collections::HashMap::new(),
+            per_drive_physical_etw_bytes: std::collections::HashMap::new(),
             per_drive_hourly_writes: std::collections::HashMap::new(),
             per_drive_temperature_history: std::collections::HashMap::new(),
             latest_smart: None,
@@ -280,6 +283,7 @@ impl SharedState {
             unack_critical: 0,
             write_source: crate::etw::WriteSource::Sysinfo,
             etw_fallback_reason: None,
+            etw_stalled: false,
             available_update: None,
             latest_ssd_delta_bytes: None,
             settings,
@@ -405,6 +409,17 @@ pub fn is_etw_running() -> bool {
         .unwrap_or(false)
 }
 
+/// Returns today's physical ETW bytes written per drive (from `Microsoft-Windows-Kernel-Disk`).
+pub fn etw_physical_bytes_today() -> std::collections::HashMap<String, u64> {
+    if let Ok(guard) = ACTIVE_ETW.lock()
+        && let Some(ref tracker) = *guard
+        && tracker.is_active()
+    {
+        return tracker.physical_bytes_today();
+    }
+    std::collections::HashMap::new()
+}
+
 /// Flushes the active ETW tracker's in-memory aggregates to SQLite.
 fn flush_active_etw(conn: &rusqlite::Connection) -> bool {
     if let Ok(guard) = ACTIVE_ETW.lock()
@@ -476,6 +491,7 @@ struct AttributionSnapshot {
     all_folders_30d: Vec<(Option<String>, String, u64)>,
     per_drive_coverage: std::collections::HashMap<String, f64>,
     per_drive_unattributed_bytes: std::collections::HashMap<String, u64>,
+    per_drive_physical_etw_bytes: std::collections::HashMap<String, u64>,
     per_drive_hourly_writes: std::collections::HashMap<String, Vec<crate::db::HourlyWrites>>,
     per_drive_temperature_history:
         std::collections::HashMap<String, Vec<crate::db::TemperaturePoint>>,
@@ -510,6 +526,7 @@ impl AttributionSnapshot {
         let mut per_drive_folders_today = std::collections::HashMap::new();
         let mut per_drive_folders_7d = std::collections::HashMap::new();
         let mut per_drive_folders_30d = std::collections::HashMap::new();
+        let per_drive_physical_etw_bytes = etw_physical_bytes_today();
         let mut per_drive_coverage = std::collections::HashMap::new();
         let mut per_drive_unattributed_bytes = std::collections::HashMap::new();
         let mut per_drive_hourly_writes = std::collections::HashMap::new();
@@ -561,7 +578,14 @@ impl AttributionSnapshot {
                 .and_then(|daily| daily.iter().find(|dw| dw.date == today))
                 .map(|dw| dw.total_bytes())
                 .unwrap_or(0);
-            let (cov_opt, unattributed) = compute_coverage_and_unattributed(measured, smart_today);
+            let physical_opt = per_drive_physical_etw_bytes.get(&drive.id).copied();
+            let (cov_opt, _smart_unattributed) =
+                compute_coverage_and_unattributed(measured, smart_today);
+            let unattributed = crate::etw_disk::compute_physical_or_smart_unattributed(
+                physical_opt,
+                smart_today,
+                measured,
+            );
             if let Some(ratio) = cov_opt {
                 per_drive_coverage.insert(drive.id.clone(), ratio.clamp(0.0, 2.0));
             }
@@ -636,6 +660,7 @@ impl AttributionSnapshot {
             all_folders_30d,
             per_drive_coverage,
             per_drive_unattributed_bytes,
+            per_drive_physical_etw_bytes,
             per_drive_hourly_writes,
             per_drive_temperature_history,
             top_processes_today,
@@ -664,6 +689,7 @@ impl AttributionSnapshot {
         s.all_folders_30d = self.all_folders_30d;
         s.per_drive_coverage = self.per_drive_coverage;
         s.per_drive_unattributed_bytes = self.per_drive_unattributed_bytes;
+        s.per_drive_physical_etw_bytes = self.per_drive_physical_etw_bytes;
         s.per_drive_hourly_writes = self.per_drive_hourly_writes;
         s.per_drive_temperature_history = self.per_drive_temperature_history;
         s.top_processes_today = self.top_processes_today;
@@ -1617,8 +1643,116 @@ pub fn spawn_smart_poller(state: AppState, is_logon_startup: bool) -> std::threa
 /// ETW aggregation flush interval: 45 seconds (never per event).
 pub const ETW_FLUSH_INTERVAL_SECS: u64 = 45;
 
+/// ETW diagnostic summary log interval: 60 seconds.
+pub const ETW_DIAG_LOG_INTERVAL_SECS: i64 = 60;
+
 /// Fallback `sysinfo` process I/O polling interval: 30 seconds.
 pub const SYSINFO_POLL_INTERVAL_SECS: u64 = 30;
+
+#[cfg(windows)]
+fn query_is_elevated() -> bool {
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION: u32 = 20;
+
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut std::ffi::c_void,
+            desired_access: u32,
+            token_handle: *mut *mut std::ffi::c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut std::ffi::c_void,
+            token_information_class: u32,
+            token_information: *mut std::ffi::c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+    }
+
+    // SAFETY: Standard Win32 token elevation query on the current process handle.
+    unsafe {
+        let mut token: *mut std::ffi::c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TokenElevation {
+            token_is_elevated: 0,
+        };
+        let mut return_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION,
+            (&mut elevation as *mut TokenElevation).cast(),
+            std::mem::size_of::<TokenElevation>() as u32,
+            &mut return_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation.token_is_elevated != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn query_is_elevated() -> bool {
+    false
+}
+
+fn compute_smart_delta_5m_bytes(conn: &rusqlite::Connection, now_ts: i64) -> u64 {
+    let cutoff = now_ts - crate::etw_diag::STALL_WINDOW_SECS;
+    let Ok(intervals) = crate::db::get_intervals_since(conn, None, cutoff) else {
+        return 0;
+    };
+    intervals
+        .into_iter()
+        .filter(|iv| iv.attribution != "baseline" && iv.attribution != "app not running")
+        .map(|iv| {
+            if iv.delta_gb > 0.0 && iv.delta_gb.is_finite() {
+                (iv.delta_gb * crate::analytics::BYTES_PER_GB).round() as u64
+            } else {
+                0
+            }
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+fn update_etw_stalled_state(
+    conn: &rusqlite::Connection,
+    state: &AppState,
+    etw_running: bool,
+    now_ts: i64,
+    etw_start_ts: i64,
+) {
+    let stalled = if etw_running {
+        let quiet_secs = crate::etw_diag::seconds_since_last_attributed_write(now_ts, etw_start_ts);
+        let measured_5m = if quiet_secs >= crate::etw_diag::STALL_WINDOW_SECS {
+            0
+        } else {
+            1
+        };
+        let smart_delta_5m = compute_smart_delta_5m_bytes(conn, now_ts);
+        crate::etw_diag::is_etw_stalled(true, measured_5m, smart_delta_5m)
+    } else {
+        false
+    };
+
+    if let Ok(mut s) = state.lock()
+        && s.etw_stalled != stalled
+    {
+        s.etw_stalled = stalled;
+        s.mark_data_changed();
+    }
+}
 
 /// Spawns the Process / ETW Attribution Poller thread.
 ///
@@ -1654,6 +1788,9 @@ pub fn spawn_procs_poller(state: AppState) -> std::thread::JoinHandle<()> {
             }
             let _guard = Guard;
 
+            // Record elevation status before attempting ETW start.
+            crate::etw_diag::set_elevated(query_is_elevated());
+
             // Gather known drives for ETW volume-to-drive mapping.
             let drives = state
                 .lock()
@@ -1672,9 +1809,11 @@ pub fn spawn_procs_poller(state: AppState) -> std::thread::JoinHandle<()> {
                     if let Ok(mut slot) = ACTIVE_ETW.lock() {
                         *slot = Some(tracker);
                     }
+                    crate::etw_diag::set_logman_active(crate::etw::is_session_listed_in_logman());
                     if let Ok(mut s) = state.lock() {
                         s.write_source = crate::etw::WriteSource::Etw;
                         s.etw_fallback_reason = None;
+                        s.etw_stalled = false;
                         s.mark_data_changed();
                     }
                     crate::logger::log_info("ETW tracker active (EstusTrace)");
@@ -1682,12 +1821,14 @@ pub fn spawn_procs_poller(state: AppState) -> std::thread::JoinHandle<()> {
                 }
                 Err(e) => {
                     let reason = e.to_string();
+                    crate::etw_diag::set_logman_active(false);
                     crate::logger::log_error(&format!(
                         "ETW tracker unavailable, falling back to sysinfo raw I/O deltas: {reason}"
                     ));
                     if let Ok(mut s) = state.lock() {
                         s.write_source = crate::etw::WriteSource::Sysinfo;
                         s.etw_fallback_reason = Some(reason);
+                        s.etw_stalled = false;
                         s.mark_data_changed();
                     }
                     false
@@ -1704,8 +1845,10 @@ pub fn spawn_procs_poller(state: AppState) -> std::thread::JoinHandle<()> {
             } else {
                 SYSINFO_POLL_INTERVAL_SECS
             };
+            let etw_start_ts = chrono::Utc::now().timestamp();
             let mut last_seen_date = current_local_date();
-            let mut last_wall_ts = chrono::Utc::now().timestamp();
+            let mut last_wall_ts = etw_start_ts;
+            let mut last_diag_log_ts = etw_start_ts;
 
             loop {
                 for _ in 0..poll_secs {
@@ -1734,6 +1877,26 @@ pub fn spawn_procs_poller(state: AppState) -> std::thread::JoinHandle<()> {
                             last_seen_date = new_date;
                         }
                         refresh_daily_dashboard_state(&state);
+                    }
+
+                    if now_wall_ts - last_diag_log_ts >= ETW_DIAG_LOG_INTERVAL_SECS {
+                        last_diag_log_ts = now_wall_ts;
+                        if etw_active {
+                            crate::etw_diag::set_logman_active(
+                                crate::etw::is_session_listed_in_logman(),
+                            );
+                        }
+                        let diag_snap = crate::etw_diag::snapshot();
+                        crate::logger::log_info(&crate::etw_diag::format_summary_line(&diag_snap));
+                        if let Ok(conn) = crate::db::init_db() {
+                            update_etw_stalled_state(
+                                &conn,
+                                &state,
+                                etw_active && is_etw_running(),
+                                now_wall_ts,
+                                etw_start_ts,
+                            );
+                        }
                     }
                 }
 
@@ -1766,6 +1929,13 @@ pub fn spawn_procs_poller(state: AppState) -> std::thread::JoinHandle<()> {
                     if let Ok(conn) = crate::db::init_db() {
                         let _ = flush_active_etw(&conn);
                         refresh_daily_dashboard_state_with_conn(&conn, &state);
+                        update_etw_stalled_state(
+                            &conn,
+                            &state,
+                            is_etw_running(),
+                            chrono::Utc::now().timestamp(),
+                            etw_start_ts,
+                        );
 
                         let today = current_local_date();
                         let today_bytes = state
