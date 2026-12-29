@@ -86,6 +86,7 @@ pub struct UiSnapshot {
     pub all_folders_30d: Vec<(Option<String>, String, u64)>,
     pub per_drive_coverage: std::collections::HashMap<String, f64>,
     pub per_drive_unattributed_bytes: std::collections::HashMap<String, u64>,
+    pub per_drive_physical_etw_bytes: std::collections::HashMap<String, u64>,
     pub per_drive_hourly_writes: std::collections::HashMap<String, Vec<crate::db::HourlyWrites>>,
     pub per_drive_temperature_history:
         std::collections::HashMap<String, Vec<crate::db::TemperaturePoint>>,
@@ -103,6 +104,7 @@ pub struct UiSnapshot {
     pub unack_critical: u32,
     pub write_source: crate::etw::WriteSource,
     pub etw_fallback_reason: Option<String>,
+    pub etw_stalled: bool,
     pub available_update: Option<crate::update_check::UpdateInfo>,
     pub settings: Settings,
     pub autostart_status: crate::autostart::AutostartStatus,
@@ -497,6 +499,7 @@ impl SsdWatchApp {
             all_folders_30d: s.all_folders_30d.clone(),
             per_drive_coverage: s.per_drive_coverage.clone(),
             per_drive_unattributed_bytes: s.per_drive_unattributed_bytes.clone(),
+            per_drive_physical_etw_bytes: s.per_drive_physical_etw_bytes.clone(),
             per_drive_hourly_writes: s.per_drive_hourly_writes.clone(),
             per_drive_temperature_history: s.per_drive_temperature_history.clone(),
             smart_error: s.smart_error.clone(),
@@ -513,6 +516,7 @@ impl SsdWatchApp {
             unack_critical: s.unack_critical,
             write_source: s.write_source,
             etw_fallback_reason: s.etw_fallback_reason.clone(),
+            etw_stalled: s.etw_stalled,
             available_update: s.available_update.clone(),
             settings: s.settings.clone(),
             autostart_status: s.autostart_status.clone(),
@@ -700,6 +704,9 @@ impl eframe::App for SsdWatchApp {
         } else if self.accuracy_running {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(250));
+        } else if self.active_tab == NavTab::Diagnostics {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(1));
         }
     }
 }

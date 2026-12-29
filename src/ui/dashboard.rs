@@ -24,6 +24,8 @@ const HEATMAP_MIN_DAYS: usize = 7;
 const COVERAGE_TOOLTIP: &str = "Coverage compares logical file writes observed by Estus \
 (ETW/sysinfo) against physical host writes reported by SMART. Logical and physical totals \
 can differ due to write amplification, pagefile/metadata I/O, caching, or unattributed system writes.";
+const PHYSICAL_ETW_TOOLTIP: &str = "Kernel ETW DiskIO physical writes recorded for this drive \
+today (cross-check against SMART Written today).";
 
 /// Renders the main Dashboard detail pane:
 /// header, segmented life bar, open key-figures strip, What-If projection slider,
@@ -273,6 +275,12 @@ fn render_key_figures_strip(
         .as_deref()
         .and_then(|id| snap.per_drive_coverage.get(id).copied());
     let coverage_text = format_coverage(coverage_ratio);
+    let physical_etw_bytes = snap
+        .selected_drive_id
+        .as_deref()
+        .and_then(|id| snap.per_drive_physical_etw_bytes.get(id).copied())
+        .filter(|&b| b > 0);
+    let physical_etw_text = format_physical_etw(physical_etw_bytes);
 
     let pct_val = if has_snapshot {
         format!("{wear_pct}%")
@@ -354,7 +362,7 @@ fn render_key_figures_strip(
     let figures = [
         ("PERCENTAGE USED", pct_val, pct_sub, pct_color),
         ("TOTAL HOST WRITES", writes_val, writes_sub, theme.text_primary),
-        ("WRITTEN TODAY", today_val, today_sub, today_color),
+        ("WRITTEN TODAY", today_val.clone(), today_sub, today_color),
         ("PROJECTED LIFESPAN", lifespan_val, lifespan_sub, lifespan_color),
     ];
 
@@ -406,6 +414,26 @@ fn render_key_figures_strip(
                 }),
         )
         .on_hover_text(COVERAGE_TOOLTIP);
+        ui.label(
+            egui::RichText::new("  |  ")
+                .size(FONT_MONO)
+                .font(egui::FontId::new(FONT_MONO, egui::FontFamily::Monospace))
+                .color(theme.text_secondary),
+        );
+        let physical_tooltip = format!(
+            "{PHYSICAL_ETW_TOOLTIP}\nSMART Written today: {today_val}\nPhysical (ETW) today: {physical_etw_text}"
+        );
+        ui.label(
+            egui::RichText::new(format!("PHYSICAL (ETW): {physical_etw_text}"))
+                .size(FONT_MONO)
+                .font(egui::FontId::new(FONT_MONO, egui::FontFamily::Monospace))
+                .color(if physical_etw_bytes.is_some() {
+                    theme.text_primary
+                } else {
+                    theme.text_muted
+                }),
+        )
+        .on_hover_text(physical_tooltip);
     });
 
     if has_snapshot {
@@ -765,6 +793,23 @@ fn render_all_drives_overview(
             .font(egui::FontId::new(FONT_MONO, egui::FontFamily::Monospace))
             .color(theme.text_secondary),
     );
+
+    let drive_labels: Vec<(String, String)> = enabled_drives
+        .iter()
+        .map(|d| (d.id.clone(), drive_display_name(d).to_string()))
+        .collect();
+    if let Some(etw_summary) =
+        format_all_drives_physical_etw_summary(&drive_labels, &snap.per_drive_physical_etw_bytes)
+    {
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(etw_summary)
+                .size(FONT_MONO)
+                .font(egui::FontId::new(FONT_MONO, egui::FontFamily::Monospace))
+                .color(theme.text_muted),
+        )
+        .on_hover_text(PHYSICAL_ETW_TOOLTIP);
+    }
 }
 
 fn paint_30d_sparkline(
@@ -1792,6 +1837,44 @@ pub fn format_coverage(ratio: Option<f64>) -> String {
     }
 }
 
+/// Formats per-drive ETW physical writes for cross-checking against SMART host writes.
+pub fn format_physical_etw(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(b) if b > 0 => format_bytes(b),
+        _ => "N/A".to_string(),
+    }
+}
+
+/// Formats a compact secondary `"PHYSICAL (ETW) today"` cross-check line for the `"All drives"`
+/// view. Returns `None` when no non-zero ETW physical write totals are present.
+pub fn format_all_drives_physical_etw_summary(
+    enabled_drives: &[(String, String)],
+    per_drive_physical_etw_bytes: &HashMap<String, u64>,
+) -> Option<String> {
+    let mut total = 0u64;
+    let mut parts = Vec::new();
+    for (drive_id, label) in enabled_drives {
+        if let Some(&bytes) = per_drive_physical_etw_bytes.get(drive_id)
+            && bytes > 0
+        {
+            total = total.saturating_add(bytes);
+            parts.push(format!("{label}: {}", format_bytes(bytes)));
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    if parts.len() == 1 {
+        Some(format!("PHYSICAL (ETW) today: {}", parts[0]))
+    } else {
+        Some(format!(
+            "PHYSICAL (ETW) today: {} total ({})",
+            format_bytes(total),
+            parts.join(" · ")
+        ))
+    }
+}
+
 /// Formats the compact secondary combined total summary line shown below the Per-Drive Overview table.
 pub fn format_combined_summary(
     drive_count: usize,
@@ -2004,6 +2087,38 @@ mod tests {
         assert_eq!(format_coverage(Some(0.842)), "84%");
         assert_eq!(format_coverage(Some(1.0)), "100%");
         assert_eq!(format_coverage(Some(2.5)), "200%");
+    }
+
+    #[test]
+    fn test_format_physical_etw_and_all_drives_summary() {
+        assert_eq!(format_physical_etw(None), "N/A");
+        assert_eq!(format_physical_etw(Some(0)), "N/A");
+        assert_eq!(format_physical_etw(Some(14_200_000_000)), "14.2 GB");
+
+        let drives = vec![
+            ("d1".to_string(), "OS Drive".to_string()),
+            ("d2".to_string(), "Games NVMe".to_string()),
+        ];
+        let mut map = HashMap::new();
+        assert_eq!(format_all_drives_physical_etw_summary(&drives, &map), None);
+
+        map.insert("d1".to_string(), 0);
+        assert_eq!(format_all_drives_physical_etw_summary(&drives, &map), None);
+
+        map.insert("d1".to_string(), 10_100_000_000);
+        assert_eq!(
+            format_all_drives_physical_etw_summary(&drives, &map),
+            Some("PHYSICAL (ETW) today: OS Drive: 10.1 GB".to_string())
+        );
+
+        map.insert("d2".to_string(), 4_100_000_000);
+        assert_eq!(
+            format_all_drives_physical_etw_summary(&drives, &map),
+            Some(
+                "PHYSICAL (ETW) today: 14.2 GB total (OS Drive: 10.1 GB · Games NVMe: 4.1 GB)"
+                    .to_string()
+            )
+        );
     }
 
     #[test]

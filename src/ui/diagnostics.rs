@@ -29,6 +29,9 @@ pub fn render(ui: &mut egui::Ui, theme: &Theme, app: &mut SsdWatchApp, snap: &Ui
             render_etw_health_card(ui, theme, snap);
             ui.add_space(SPACE_MD);
 
+            render_etw_pipeline_counters_card(ui, theme);
+            ui.add_space(SPACE_MD);
+
             render_accuracy_check_card(ui, theme, app, snap);
             ui.add_space(SPACE_MD);
 
@@ -204,8 +207,286 @@ fn get_or_refresh_logman_status(ctx: &egui::Context, force_refresh: bool) -> boo
         return cached;
     }
     let listed = crate::etw::is_session_listed_in_logman();
+    crate::etw_diag::set_logman_active(listed);
     ctx.data_mut(|d| d.insert_temp(cache_id, listed));
     listed
+}
+
+fn render_etw_pipeline_counters_card(ui: &mut egui::Ui, theme: &Theme) {
+    let diag = crate::etw_diag::snapshot();
+    let has_losses = diag.events_lost > 0 || diag.buffers_lost > 0;
+    let (status_label, status_color) = if has_losses {
+        ("LOSSES DETECTED", theme.health_red)
+    } else if diag.session_active_in_logman {
+        ("ACTIVE", theme.health_green)
+    } else {
+        ("IDLE", theme.text_muted)
+    };
+
+    theme::card(ui, theme, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("ETW Pipeline Counters")
+                    .size(FONT_HEADING)
+                    .font(ui_medium(FONT_HEADING))
+                    .color(theme.text_primary),
+            );
+            ui.add_space(SPACE_SM);
+            theme::badge(ui, theme, status_label, status_color);
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new("Live (1s refresh)")
+                        .size(FONT_LABEL)
+                        .color(theme.text_muted),
+                );
+            });
+        });
+
+        ui.add_space(SPACE_MD);
+        paint_hairline(ui, theme);
+
+        let elevated_color = if diag.is_elevated {
+            theme.health_green
+        } else {
+            theme.health_amber
+        };
+        let logman_color = if diag.session_active_in_logman {
+            theme.health_green
+        } else {
+            theme.health_amber
+        };
+        let rundown_text = if diag.last_rundown_ts > 0 {
+            format_local_timestamp(diag.last_rundown_ts)
+        } else {
+            String::from("Never")
+        };
+
+        render_metric_row(
+            ui,
+            theme,
+            "Elevated",
+            if diag.is_elevated { "Yes" } else { "No" },
+            elevated_color,
+        );
+        render_metric_row(
+            ui,
+            theme,
+            "Session active in logman",
+            if diag.session_active_in_logman {
+                "Yes"
+            } else {
+                "No"
+            },
+            logman_color,
+        );
+        render_metric_row(
+            ui,
+            theme,
+            "Last rundown",
+            &rundown_text,
+            theme.text_secondary,
+        );
+        render_metric_row(
+            ui,
+            theme,
+            "Events lost",
+            &format_with_commas(diag.events_lost),
+            if diag.events_lost > 0 {
+                theme.health_red
+            } else {
+                theme.text_primary
+            },
+        );
+        render_metric_row(
+            ui,
+            theme,
+            "Buffers lost",
+            &format_with_commas(diag.buffers_lost),
+            if diag.buffers_lost > 0 {
+                theme.health_red
+            } else {
+                theme.text_primary
+            },
+        );
+        if let Some(err) = &diag.last_error {
+            render_kv_row(ui, theme, "Last error", err, theme.health_red);
+        }
+
+        ui.add_space(SPACE_SM);
+        let counter_rows: [(&str, String); 16] = [
+            (
+                "Kernel-File events",
+                format_with_commas(diag.kernel_file_events),
+            ),
+            (
+                "Kernel-Disk events",
+                format_with_commas(diag.kernel_disk_events),
+            ),
+            (
+                "Kernel-Process events",
+                format_with_commas(diag.kernel_process_events),
+            ),
+            (
+                "Write events seen",
+                format_with_commas(diag.write_events_seen),
+            ),
+            (
+                "Write events resolved",
+                format_with_commas(diag.write_events_resolved_name),
+            ),
+            (
+                "Disk write events",
+                format_with_commas(diag.disk_write_events_seen),
+            ),
+            ("Disk write bytes", format_bytes(diag.disk_write_bytes)),
+            (
+                "Dropped (unresolved name)",
+                format_with_commas(diag.dropped_unresolved_name),
+            ),
+            (
+                "Dropped (non-local path)",
+                format_with_commas(diag.dropped_non_local_path),
+            ),
+            (
+                "Dropped (unmapped volume)",
+                format_with_commas(diag.dropped_unmapped_volume),
+            ),
+            (
+                "Dropped (unknown process)",
+                format_with_commas(diag.dropped_unknown_process),
+            ),
+            (
+                "Dropped (zero bytes)",
+                format_with_commas(diag.dropped_zero_bytes),
+            ),
+            ("Rows flushed", format_with_commas(diag.rows_flushed)),
+            (
+                "Rows flushed (null drive)",
+                format_with_commas(diag.rows_flushed_null_drive),
+            ),
+            ("File cache size", format_with_commas(diag.file_cache_size)),
+            (
+                "Pending unresolved writes",
+                format_with_commas(diag.pending_unresolved_writes),
+            ),
+        ];
+
+        for (label, value) in &counter_rows {
+            render_metric_row(ui, theme, label, value, theme.text_primary);
+        }
+
+        ui.add_space(SPACE_MD);
+        ui.label(
+            egui::RichText::new("EVENTS BY PROVIDER & ID")
+                .size(FONT_LABEL)
+                .font(ui_medium(FONT_LABEL))
+                .color(theme.text_muted),
+        );
+        ui.add_space(SPACE_XS);
+
+        if diag.provider_event_counts.is_empty() {
+            ui.label(
+                egui::RichText::new("No ETW events received yet.")
+                    .size(FONT_BODY)
+                    .color(theme.text_muted),
+            );
+            return;
+        }
+
+        let total_w = ui.available_width();
+        let col_count = 110.0;
+        let col_id = 90.0;
+        let col_provider = (total_w - col_count - col_id - SPACE_LG * 2.0).max(140.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = SPACE_LG;
+            ui.add_sized(
+                [col_provider, 20.0],
+                egui::Label::new(
+                    egui::RichText::new("PROVIDER")
+                        .size(FONT_LABEL)
+                        .font(ui_medium(FONT_LABEL))
+                        .color(theme.text_muted),
+                ),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_sized(
+                    [col_count, 20.0],
+                    egui::Label::new(
+                        egui::RichText::new("COUNT")
+                            .size(FONT_LABEL)
+                            .font(ui_medium(FONT_LABEL))
+                            .color(theme.text_muted),
+                    ),
+                );
+                ui.add_sized(
+                    [col_id, 20.0],
+                    egui::Label::new(
+                        egui::RichText::new("EVENT ID")
+                            .size(FONT_LABEL)
+                            .font(ui_medium(FONT_LABEL))
+                            .color(theme.text_muted),
+                    ),
+                );
+            });
+        });
+        paint_hairline(ui, theme);
+
+        egui::ScrollArea::vertical()
+            .id_salt("diagnostics_etw_event_counts_scroll")
+            .max_height(240.0)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (provider, event_id, count) in &diag.provider_event_counts {
+                    let row_rect = egui::Rect::from_min_size(
+                        ui.cursor().min,
+                        egui::Vec2::new(ui.available_width(), 24.0),
+                    );
+                    if ui.rect_contains_pointer(row_rect) {
+                        ui.painter().rect_filled(
+                            row_rect,
+                            egui::CornerRadius::ZERO,
+                            theme.bg_elevated,
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = SPACE_LG;
+                        ui.add_sized(
+                            [col_provider, 23.0],
+                            egui::Label::new(
+                                egui::RichText::new(provider)
+                                    .size(FONT_MONO)
+                                    .monospace()
+                                    .color(theme.text_primary),
+                            ),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_sized(
+                                [col_count, 23.0],
+                                egui::Label::new(
+                                    egui::RichText::new(format_with_commas(*count))
+                                        .size(FONT_MONO)
+                                        .monospace()
+                                        .color(theme.text_primary),
+                                ),
+                            );
+                            ui.add_sized(
+                                [col_id, 23.0],
+                                egui::Label::new(
+                                    egui::RichText::new(event_id.to_string())
+                                        .size(FONT_MONO)
+                                        .monospace()
+                                        .color(theme.text_secondary),
+                                ),
+                            );
+                        });
+                    });
+                    paint_hairline(ui, theme);
+                }
+            });
+    });
 }
 
 fn etw_source_badge(theme: &Theme, source: WriteSource) -> (&'static str, egui::Color32) {
