@@ -186,6 +186,24 @@ pub struct SharedState {
     pub per_drive_snapshots: std::collections::HashMap<String, SmartSnapshot>,
     pub per_drive_daily_writes: std::collections::HashMap<String, Vec<crate::db::DailyWrites>>,
     pub per_drive_intervals: std::collections::HashMap<String, Vec<crate::db::SnapshotInterval>>,
+    pub per_drive_processes_today: std::collections::HashMap<String, Vec<(String, u64)>>,
+    pub per_drive_processes_7d: std::collections::HashMap<String, Vec<(String, u64)>>,
+    pub per_drive_processes_30d: std::collections::HashMap<String, Vec<(String, u64)>>,
+    pub per_drive_folders_today: std::collections::HashMap<String, Vec<(String, u64)>>,
+    pub per_drive_folders_7d: std::collections::HashMap<String, Vec<(String, u64)>>,
+    pub per_drive_folders_30d: std::collections::HashMap<String, Vec<(String, u64)>>,
+    pub all_processes_today: Vec<(Option<String>, String, u64)>,
+    pub all_processes_7d: Vec<(Option<String>, String, u64)>,
+    pub all_processes_30d: Vec<(Option<String>, String, u64)>,
+    pub all_folders_today: Vec<(Option<String>, String, u64)>,
+    pub all_folders_7d: Vec<(Option<String>, String, u64)>,
+    pub all_folders_30d: Vec<(Option<String>, String, u64)>,
+    pub per_drive_coverage: std::collections::HashMap<String, f64>,
+    pub per_drive_unattributed_bytes: std::collections::HashMap<String, u64>,
+    pub per_drive_physical_etw_bytes: std::collections::HashMap<String, u64>,
+    pub per_drive_hourly_writes: std::collections::HashMap<String, Vec<crate::db::HourlyWrites>>,
+    pub per_drive_temperature_history:
+        std::collections::HashMap<String, Vec<crate::db::TemperaturePoint>>,
     pub latest_smart: Option<SmartSnapshot>,
     pub smart_error: Option<SmartError>,
     pub daily_writes: Vec<crate::db::DailyWrites>,
@@ -203,6 +221,7 @@ pub struct SharedState {
     pub unack_critical: u32,
     pub write_source: crate::etw::WriteSource,
     pub etw_fallback_reason: Option<String>,
+    pub etw_stalled: bool,
     pub available_update: Option<crate::update_check::UpdateInfo>,
     pub latest_ssd_delta_bytes: Option<u64>,
     pub settings: Settings,
@@ -230,6 +249,23 @@ impl SharedState {
             per_drive_snapshots: std::collections::HashMap::new(),
             per_drive_daily_writes: std::collections::HashMap::new(),
             per_drive_intervals: std::collections::HashMap::new(),
+            per_drive_processes_today: std::collections::HashMap::new(),
+            per_drive_processes_7d: std::collections::HashMap::new(),
+            per_drive_processes_30d: std::collections::HashMap::new(),
+            per_drive_folders_today: std::collections::HashMap::new(),
+            per_drive_folders_7d: std::collections::HashMap::new(),
+            per_drive_folders_30d: std::collections::HashMap::new(),
+            all_processes_today: Vec::new(),
+            all_processes_7d: Vec::new(),
+            all_processes_30d: Vec::new(),
+            all_folders_today: Vec::new(),
+            all_folders_7d: Vec::new(),
+            all_folders_30d: Vec::new(),
+            per_drive_coverage: std::collections::HashMap::new(),
+            per_drive_unattributed_bytes: std::collections::HashMap::new(),
+            per_drive_physical_etw_bytes: std::collections::HashMap::new(),
+            per_drive_hourly_writes: std::collections::HashMap::new(),
+            per_drive_temperature_history: std::collections::HashMap::new(),
             latest_smart: None,
             smart_error: None,
             daily_writes: Vec::new(),
@@ -247,6 +283,7 @@ impl SharedState {
             unack_critical: 0,
             write_source: crate::etw::WriteSource::Sysinfo,
             etw_fallback_reason: None,
+            etw_stalled: false,
             available_update: None,
             latest_ssd_delta_bytes: None,
             settings,
@@ -321,6 +358,349 @@ pub type AppState = Arc<Mutex<SharedState>>;
 /// Creates a new thread-safe `AppState` wrapper around `SharedState`.
 pub fn new_app_state(settings: Settings) -> AppState {
     Arc::new(Mutex::new(SharedState::new(settings)))
+}
+
+/// Global handle to the active ETW tracker session (when running elevated on Windows).
+static ACTIVE_ETW: Mutex<Option<crate::etw::EtwTracker>> = Mutex::new(None);
+
+/// Stops and drops the active ETW tracker cleanly, if one is running.
+pub fn stop_active_etw() {
+    if let Ok(mut guard) = ACTIVE_ETW.lock()
+        && let Some(mut tracker) = guard.take()
+    {
+        tracker.stop();
+    }
+}
+
+/// Rebuilds the active ETW tracker's volume-to-drive map when detected drives change.
+pub fn update_etw_drives(drives: &[DriveInfo]) {
+    if let Ok(guard) = ACTIVE_ETW.lock()
+        && let Some(ref tracker) = *guard
+    {
+        tracker.update_drive_mapping(drives);
+    }
+}
+
+/// Returns per-drive measured ETW write bytes for `pid`.
+pub fn etw_measured_for_pid_by_drive(pid: u32) -> std::collections::HashMap<String, u64> {
+    if let Ok(guard) = ACTIVE_ETW.lock()
+        && let Some(ref tracker) = *guard
+    {
+        return tracker.measured_bytes_for_pid_by_drive(pid);
+    }
+    std::collections::HashMap::new()
+}
+
+/// Resets the active ETW tracker's byte counter for `pid`.
+pub fn etw_reset_pid_counter(pid: u32) {
+    if let Ok(guard) = ACTIVE_ETW.lock()
+        && let Some(ref tracker) = *guard
+    {
+        tracker.reset_pid_counter(pid);
+    }
+}
+
+/// Returns `true` if the active ETW tracker is currently running.
+pub fn is_etw_running() -> bool {
+    ACTIVE_ETW
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|t| t.is_active()))
+        .unwrap_or(false)
+}
+
+/// Returns today's physical ETW bytes written per drive (from `Microsoft-Windows-Kernel-Disk`).
+pub fn etw_physical_bytes_today() -> std::collections::HashMap<String, u64> {
+    if let Ok(guard) = ACTIVE_ETW.lock()
+        && let Some(ref tracker) = *guard
+        && tracker.is_active()
+    {
+        return tracker.physical_bytes_today();
+    }
+    std::collections::HashMap::new()
+}
+
+/// Flushes the active ETW tracker's in-memory aggregates to SQLite.
+fn flush_active_etw(conn: &rusqlite::Connection) -> bool {
+    if let Ok(guard) = ACTIVE_ETW.lock()
+        && let Some(ref tracker) = *guard
+        && tracker.is_active()
+    {
+        if let Err(e) = tracker.flush_to_db(conn) {
+            crate::logger::log_error(&format!("Failed to flush ETW aggregates to DB: {e}"));
+        }
+        return true;
+    }
+    false
+}
+
+/// Returns the active ETW tracker's recent window culprits, if available.
+fn etw_window_culprits() -> crate::etw::WindowCulprits {
+    ACTIVE_ETW
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|t| t.snapshot_window_culprits()))
+        .unwrap_or((None, None))
+}
+
+/// Computes the attribution coverage ratio (`measured / smart_delta`) and unattributed
+/// write bytes (`smart_delta.saturating_sub(measured)`).
+///
+/// Returns `(None, 0)` when `smart_delta_bytes == 0`.
+pub fn compute_coverage_and_unattributed(
+    measured_bytes: u64,
+    smart_delta_bytes: u64,
+) -> (Option<f64>, u64) {
+    if smart_delta_bytes == 0 {
+        return (None, 0);
+    }
+    let ratio = measured_bytes as f64 / smart_delta_bytes as f64;
+    let unattributed = smart_delta_bytes.saturating_sub(measured_bytes);
+    (Some(ratio), unattributed)
+}
+
+/// Aggregates `(drive_id, process_name, bytes)` rows into total bytes per process name.
+fn aggregate_process_totals(
+    rows: &[(Option<String>, String, u64)],
+    limit: usize,
+) -> Vec<(String, u64)> {
+    let mut totals: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for (_, name, bytes) in rows {
+        let entry = totals.entry(name.clone()).or_insert(0);
+        *entry = entry.saturating_add(*bytes);
+    }
+    let mut out: Vec<(String, u64)> = totals.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    out.truncate(limit);
+    out
+}
+
+/// Snapshot of per-drive and aggregated attribution, coverage, hourly, and temperature data.
+struct AttributionSnapshot {
+    per_drive_processes_today: std::collections::HashMap<String, Vec<(String, u64)>>,
+    per_drive_processes_7d: std::collections::HashMap<String, Vec<(String, u64)>>,
+    per_drive_processes_30d: std::collections::HashMap<String, Vec<(String, u64)>>,
+    per_drive_folders_today: std::collections::HashMap<String, Vec<(String, u64)>>,
+    per_drive_folders_7d: std::collections::HashMap<String, Vec<(String, u64)>>,
+    per_drive_folders_30d: std::collections::HashMap<String, Vec<(String, u64)>>,
+    all_processes_today: Vec<(Option<String>, String, u64)>,
+    all_processes_7d: Vec<(Option<String>, String, u64)>,
+    all_processes_30d: Vec<(Option<String>, String, u64)>,
+    all_folders_today: Vec<(Option<String>, String, u64)>,
+    all_folders_7d: Vec<(Option<String>, String, u64)>,
+    all_folders_30d: Vec<(Option<String>, String, u64)>,
+    per_drive_coverage: std::collections::HashMap<String, f64>,
+    per_drive_unattributed_bytes: std::collections::HashMap<String, u64>,
+    per_drive_physical_etw_bytes: std::collections::HashMap<String, u64>,
+    per_drive_hourly_writes: std::collections::HashMap<String, Vec<crate::db::HourlyWrites>>,
+    per_drive_temperature_history:
+        std::collections::HashMap<String, Vec<crate::db::TemperaturePoint>>,
+    top_processes_today: Vec<(String, u64)>,
+    top_processes_7d: Vec<(String, u64)>,
+    top_processes_30d: Vec<(String, u64)>,
+    top_folders_today: Vec<(String, u64)>,
+    top_folders_7d: Vec<(String, u64)>,
+    top_folders_30d: Vec<(String, u64)>,
+    hourly_writes: Vec<crate::db::HourlyWrites>,
+    temperature_history: Vec<crate::db::TemperaturePoint>,
+}
+
+impl AttributionSnapshot {
+    fn load(
+        conn: &rusqlite::Connection,
+        drives: &[DriveInfo],
+        per_drive_daily: &std::collections::HashMap<String, Vec<crate::db::DailyWrites>>,
+        today: NaiveDate,
+        write_source: crate::etw::WriteSource,
+    ) -> Self {
+        let now_ts = chrono::Utc::now().timestamp();
+        let (today_start_ts, _) = crate::db::local_day_bounds_ts(today, &Local);
+        let ts_7d = now_ts - 7 * 86_400;
+        let ts_30d = now_ts - 30 * 86_400;
+        let day_7d = today - chrono::Duration::days(7);
+        let day_30d = today - chrono::Duration::days(30);
+
+        let mut per_drive_processes_today = std::collections::HashMap::new();
+        let mut per_drive_processes_7d = std::collections::HashMap::new();
+        let mut per_drive_processes_30d = std::collections::HashMap::new();
+        let mut per_drive_folders_today = std::collections::HashMap::new();
+        let mut per_drive_folders_7d = std::collections::HashMap::new();
+        let mut per_drive_folders_30d = std::collections::HashMap::new();
+        let per_drive_physical_etw_bytes = etw_physical_bytes_today();
+        let mut per_drive_coverage = std::collections::HashMap::new();
+        let mut per_drive_unattributed_bytes = std::collections::HashMap::new();
+        let mut per_drive_hourly_writes = std::collections::HashMap::new();
+        let mut per_drive_temperature_history = std::collections::HashMap::new();
+
+        for drive in drives {
+            let p_today: Vec<(String, u64)> =
+                crate::db::top_processes_for_drive(conn, Some(&drive.id), today_start_ts, Some("etw"), 10)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(_, name, bytes)| (name, bytes))
+                    .collect();
+            let p_7d: Vec<(String, u64)> =
+                crate::db::top_processes_for_drive(conn, Some(&drive.id), ts_7d, Some("etw"), 10)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(_, name, bytes)| (name, bytes))
+                    .collect();
+            let p_30d: Vec<(String, u64)> =
+                crate::db::top_processes_for_drive(conn, Some(&drive.id), ts_30d, Some("etw"), 10)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(_, name, bytes)| (name, bytes))
+                    .collect();
+
+            let f_today: Vec<(String, u64)> =
+                crate::db::top_folders_for_drive(conn, Some(&drive.id), today, 20)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(_, folder, bytes)| (folder, bytes))
+                    .collect();
+            let f_7d: Vec<(String, u64)> =
+                crate::db::top_folders_for_drive(conn, Some(&drive.id), day_7d, 20)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(_, folder, bytes)| (folder, bytes))
+                    .collect();
+            let f_30d: Vec<(String, u64)> =
+                crate::db::top_folders_for_drive(conn, Some(&drive.id), day_30d, 20)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(_, folder, bytes)| (folder, bytes))
+                    .collect();
+
+            let measured = crate::db::measured_bytes_since(conn, &drive.id, today_start_ts, "etw")
+                .unwrap_or(0);
+            let smart_today = per_drive_daily
+                .get(&drive.id)
+                .and_then(|daily| daily.iter().find(|dw| dw.date == today))
+                .map(|dw| dw.total_bytes())
+                .unwrap_or(0);
+            let physical_opt = per_drive_physical_etw_bytes.get(&drive.id).copied();
+            let (cov_opt, _smart_unattributed) =
+                compute_coverage_and_unattributed(measured, smart_today);
+            let unattributed = crate::etw_disk::compute_physical_or_smart_unattributed(
+                physical_opt,
+                smart_today,
+                measured,
+            );
+            if let Some(ratio) = cov_opt {
+                per_drive_coverage.insert(drive.id.clone(), ratio.clamp(0.0, 2.0));
+            }
+            per_drive_unattributed_bytes.insert(drive.id.clone(), unattributed);
+
+            per_drive_processes_today.insert(drive.id.clone(), p_today);
+            per_drive_processes_7d.insert(drive.id.clone(), p_7d);
+            per_drive_processes_30d.insert(drive.id.clone(), p_30d);
+            per_drive_folders_today.insert(drive.id.clone(), f_today);
+            per_drive_folders_7d.insert(drive.id.clone(), f_7d);
+            per_drive_folders_30d.insert(drive.id.clone(), f_30d);
+            per_drive_hourly_writes.insert(
+                drive.id.clone(),
+                crate::db::hourly_writes(conn, Some(&drive.id), 14).unwrap_or_default(),
+            );
+            per_drive_temperature_history.insert(
+                drive.id.clone(),
+                crate::db::temperature_history(conn, Some(&drive.id), 30).unwrap_or_default(),
+            );
+        }
+
+        let all_processes_today =
+            crate::db::top_processes_for_drive(conn, None, today_start_ts, Some("etw"), 20)
+                .unwrap_or_default();
+        let all_processes_7d =
+            crate::db::top_processes_for_drive(conn, None, ts_7d, Some("etw"), 20)
+                .unwrap_or_default();
+        let all_processes_30d =
+            crate::db::top_processes_for_drive(conn, None, ts_30d, Some("etw"), 20)
+                .unwrap_or_default();
+
+        let all_folders_today =
+            crate::db::top_folders_for_drive(conn, None, today, 20).unwrap_or_default();
+        let all_folders_7d =
+            crate::db::top_folders_for_drive(conn, None, day_7d, 20).unwrap_or_default();
+        let all_folders_30d =
+            crate::db::top_folders_for_drive(conn, None, day_30d, 20).unwrap_or_default();
+
+        // Keep legacy top_processes_* populated honestly: measured ETW when active, raw sysinfo deltas on fallback.
+        let (top_processes_today, top_processes_7d, top_processes_30d) = match write_source {
+            crate::etw::WriteSource::Etw => (
+                aggregate_process_totals(&all_processes_today, 10),
+                aggregate_process_totals(&all_processes_7d, 10),
+                aggregate_process_totals(&all_processes_30d, 10),
+            ),
+            crate::etw::WriteSource::Sysinfo => (
+                crate::db::top_processes(conn, today_start_ts, 10).unwrap_or_default(),
+                crate::db::top_processes(conn, ts_7d, 10).unwrap_or_default(),
+                crate::db::top_processes(conn, ts_30d, 10).unwrap_or_default(),
+            ),
+        };
+
+        let top_folders_today = crate::db::top_folders(conn, today, 20).unwrap_or_default();
+        let top_folders_7d = crate::db::top_folders(conn, day_7d, 20).unwrap_or_default();
+        let top_folders_30d = crate::db::top_folders(conn, day_30d, 20).unwrap_or_default();
+        let hourly_writes = crate::db::hourly_writes(conn, None, 14).unwrap_or_default();
+        let temperature_history =
+            crate::db::temperature_history(conn, None, 30).unwrap_or_default();
+
+        Self {
+            per_drive_processes_today,
+            per_drive_processes_7d,
+            per_drive_processes_30d,
+            per_drive_folders_today,
+            per_drive_folders_7d,
+            per_drive_folders_30d,
+            all_processes_today,
+            all_processes_7d,
+            all_processes_30d,
+            all_folders_today,
+            all_folders_7d,
+            all_folders_30d,
+            per_drive_coverage,
+            per_drive_unattributed_bytes,
+            per_drive_physical_etw_bytes,
+            per_drive_hourly_writes,
+            per_drive_temperature_history,
+            top_processes_today,
+            top_processes_7d,
+            top_processes_30d,
+            top_folders_today,
+            top_folders_7d,
+            top_folders_30d,
+            hourly_writes,
+            temperature_history,
+        }
+    }
+
+    fn apply_to_state(self, s: &mut SharedState) {
+        s.per_drive_processes_today = self.per_drive_processes_today;
+        s.per_drive_processes_7d = self.per_drive_processes_7d;
+        s.per_drive_processes_30d = self.per_drive_processes_30d;
+        s.per_drive_folders_today = self.per_drive_folders_today;
+        s.per_drive_folders_7d = self.per_drive_folders_7d;
+        s.per_drive_folders_30d = self.per_drive_folders_30d;
+        s.all_processes_today = self.all_processes_today;
+        s.all_processes_7d = self.all_processes_7d;
+        s.all_processes_30d = self.all_processes_30d;
+        s.all_folders_today = self.all_folders_today;
+        s.all_folders_7d = self.all_folders_7d;
+        s.all_folders_30d = self.all_folders_30d;
+        s.per_drive_coverage = self.per_drive_coverage;
+        s.per_drive_unattributed_bytes = self.per_drive_unattributed_bytes;
+        s.per_drive_physical_etw_bytes = self.per_drive_physical_etw_bytes;
+        s.per_drive_hourly_writes = self.per_drive_hourly_writes;
+        s.per_drive_temperature_history = self.per_drive_temperature_history;
+        s.top_processes_today = self.top_processes_today;
+        s.top_processes_7d = self.top_processes_7d;
+        s.top_processes_30d = self.top_processes_30d;
+        s.top_folders_today = self.top_folders_today;
+        s.top_folders_7d = self.top_folders_7d;
+        s.top_folders_30d = self.top_folders_30d;
+        s.hourly_writes = self.hourly_writes;
+        s.temperature_history = self.temperature_history;
+    }
 }
 
 /// Triggers a Windows toast notification when daily write threshold is exceeded.
@@ -553,6 +933,7 @@ pub fn handle_tray_events(
         } else if event.id == *quit_id {
             crate::logger::log_info("Tray menu: Quit clicked. Terminating application.");
             take_exit_snapshot(state);
+            stop_active_etw();
             if let Ok(mut s) = state.lock() {
                 s.should_quit = true;
             }
@@ -712,7 +1093,11 @@ pub fn initialize_database_and_state(state: &AppState) -> Result<()> {
 
     let drives = crate::db::get_drives(&conn)?;
     let mut per_drive_snaps = std::collections::HashMap::new();
-    let mut per_drive_writes = std::collections::HashMap::new();
+    let mut per_drive_writes: std::collections::HashMap<String, Vec<crate::db::DailyWrites>> =
+        crate::db::daily_writes_per_drive(&conn, 30)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
     let mut per_drive_intervals = std::collections::HashMap::new();
     let mut first_snap = None;
 
@@ -723,7 +1108,9 @@ pub fn initialize_database_and_state(state: &AppState) -> Result<()> {
             }
             per_drive_snaps.insert(drive.id.clone(), snap);
         }
-        if let Ok(daily) = crate::db::daily_writes(&conn, Some(&drive.id), 30) {
+        if !per_drive_writes.contains_key(&drive.id)
+            && let Ok(daily) = crate::db::daily_writes(&conn, Some(&drive.id), 30)
+        {
             per_drive_writes.insert(drive.id.clone(), daily);
         }
         if let Ok(intervals) = crate::db::get_intervals_24h(&conn, Some(&drive.id)) {
@@ -734,22 +1121,13 @@ pub fn initialize_database_and_state(state: &AppState) -> Result<()> {
     let daily_writes = crate::db::daily_writes(&conn, None, 30)?;
     let intervals_24h = crate::db::get_intervals_24h(&conn, None).unwrap_or_default();
 
-    let now_ts = chrono::Utc::now().timestamp();
-    let today = Local::now().date_naive();
-    let today_start_ts = today
-        .and_hms_opt(0, 0, 0)
-        .and_then(|t| t.and_local_timezone(Local).single())
-        .map(|dt| dt.timestamp())
-        .unwrap_or(now_ts - 86_400);
-
-    let top_today = crate::db::top_processes(&conn, today_start_ts, 10)?;
-    let top_7d = crate::db::top_processes(&conn, now_ts - 7 * 86_400, 10)?;
-    let top_30d = crate::db::top_processes(&conn, now_ts - 30 * 86_400, 10)?;
-    let top_folders_today = crate::db::top_folders(&conn, today, 20).unwrap_or_default();
-    let top_folders_7d = crate::db::top_folders(&conn, today - chrono::Duration::days(7), 20).unwrap_or_default();
-    let top_folders_30d = crate::db::top_folders(&conn, today - chrono::Duration::days(30), 20).unwrap_or_default();
-    let hourly = crate::db::hourly_writes(&conn, None, 14).unwrap_or_default();
-    let temp_hist = crate::db::temperature_history(&conn, None, 30).unwrap_or_default();
+    let today = current_local_date();
+    let write_source = state
+        .lock()
+        .map(|s| s.write_source)
+        .unwrap_or(crate::etw::WriteSource::Sysinfo);
+    let attribution =
+        AttributionSnapshot::load(&conn, &drives, &per_drive_writes, today, write_source);
     let alerts = crate::db::recent_alerts(&conn, 200).unwrap_or_default();
     let (unack_warnings, unack_critical) = crate::db::unacknowledged_alert_counts(&conn).unwrap_or((0, 0));
 
@@ -761,14 +1139,7 @@ pub fn initialize_database_and_state(state: &AppState) -> Result<()> {
         s.latest_smart = first_snap;
         s.daily_writes = daily_writes;
         s.intervals_24h = intervals_24h;
-        s.top_processes_today = top_today;
-        s.top_processes_7d = top_7d;
-        s.top_processes_30d = top_30d;
-        s.top_folders_today = top_folders_today;
-        s.top_folders_7d = top_folders_7d;
-        s.top_folders_30d = top_folders_30d;
-        s.hourly_writes = hourly;
-        s.temperature_history = temp_hist;
+        attribution.apply_to_state(&mut s);
         s.alerts = alerts;
         s.unack_warnings = unack_warnings;
         s.unack_critical = unack_critical;
@@ -781,6 +1152,97 @@ pub fn initialize_database_and_state(state: &AppState) -> Result<()> {
 pub const LOGON_INITIAL_DELAY_SECS: u64 = 20;
 pub const LOGON_RETRY_INTERVAL_SECS: u64 = 5;
 pub const LOGON_MAX_RETRIES: usize = 3;
+
+/// Wall-clock jump threshold (in seconds) used to detect resume from sleep/hibernate.
+pub const WALL_JUMP_WAKE_THRESHOLD_SECS: i64 = 60;
+
+/// Returns the current local calendar date. Never cache across midnight.
+pub fn current_local_date() -> NaiveDate {
+    Local::now().date_naive()
+}
+
+/// Computes the number of seconds until the next local midnight (00:00:00),
+/// handling DST transitions safely via `chrono::LocalResult` without panicking.
+pub fn seconds_until_next_local_midnight(now: chrono::DateTime<Local>) -> i64 {
+    let next_midnight = now
+        .date_naive()
+        .succ_opt()
+        .and_then(|tomorrow| tomorrow.and_hms_opt(0, 0, 0))
+        .and_then(|naive_dt| match naive_dt.and_local_timezone(Local) {
+            chrono::LocalResult::Single(dt) => Some(dt),
+            chrono::LocalResult::Ambiguous(earliest, _) => Some(earliest),
+            chrono::LocalResult::None => naive_dt
+                .checked_add_signed(chrono::Duration::hours(1))
+                .and_then(|dt2| dt2.and_local_timezone(Local).earliest()),
+        });
+
+    match next_midnight {
+        Some(target) => (target.timestamp() - now.timestamp()).max(0),
+        None => {
+            use chrono::Timelike;
+            let elapsed_today =
+                now.hour() as i64 * 3600 + now.minute() as i64 * 60 + now.second() as i64;
+            (86_400 - elapsed_today).max(0)
+        }
+    }
+}
+
+/// Formats the countdown until the next local midnight daily reset
+/// (e.g. `"next daily reset at 00:00 (in 4h 22m)"`).
+pub fn format_time_until_midnight(now: chrono::DateTime<Local>) -> String {
+    let secs = seconds_until_next_local_midnight(now);
+    let total_mins = secs / 60;
+    let hours = total_mins / 60;
+    let mins = total_mins % 60;
+    if hours > 0 {
+        format!("next daily reset at 00:00 (in {hours}h {mins}m)")
+    } else {
+        format!("next daily reset at 00:00 (in {mins}m)")
+    }
+}
+
+/// Refreshes daily write aggregates, per-drive maps, attribution, coverage, and unattributed bytes
+/// for the current local date using an existing DB connection, then wakes the UI thread.
+fn refresh_daily_dashboard_state_with_conn(conn: &rusqlite::Connection, state: &AppState) {
+    let today = current_local_date();
+    let drives = crate::db::get_drives(conn).unwrap_or_default();
+    let mut per_drive_writes: std::collections::HashMap<String, Vec<crate::db::DailyWrites>> =
+        crate::db::daily_writes_per_drive(conn, 30)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    for drive in &drives {
+        if !per_drive_writes.contains_key(&drive.id)
+            && let Ok(daily) = crate::db::daily_writes(conn, Some(&drive.id), 30)
+        {
+            per_drive_writes.insert(drive.id.clone(), daily);
+        }
+    }
+
+    let daily_writes = crate::db::daily_writes(conn, None, 30).unwrap_or_default();
+    let write_source = state
+        .lock()
+        .map(|s| s.write_source)
+        .unwrap_or(crate::etw::WriteSource::Sysinfo);
+    let attribution =
+        AttributionSnapshot::load(conn, &drives, &per_drive_writes, today, write_source);
+
+    if let Ok(mut s) = state.lock() {
+        s.daily_writes = daily_writes;
+        s.per_drive_daily_writes = per_drive_writes;
+        attribution.apply_to_state(&mut s);
+        s.mark_data_changed();
+    }
+}
+
+/// Refreshes daily write aggregates, per-drive daily writes, top processes, top folders,
+/// coverage, and unattributed bytes for the current local date, then wakes the UI thread.
+pub fn refresh_daily_dashboard_state(state: &AppState) {
+    let Ok(conn) = crate::db::init_db() else {
+        return;
+    };
+    refresh_daily_dashboard_state_with_conn(&conn, state);
+}
 
 /// Executes a complete SMART scan and query cycle for all detected and enabled drives.
 /// Returns `true` if drives were successfully discovered and queried, `false` otherwise.
@@ -879,16 +1341,29 @@ pub fn poll_smart_cycle(state: &AppState) -> bool {
                         );
 
                         // Evaluate spike & health alerts (persisted to SQLite + optional toast/webhook)
+                        let (etw_proc, etw_folder) = etw_window_culprits();
                         let (spike_gb, spike_cd, temp_warn, spare_warn, webhook_cfg, culprit_proc, culprit_folder) =
                             if let Ok(s) = state.lock() {
+                                let proc_c = s
+                                    .per_drive_processes_today
+                                    .get(&info.id)
+                                    .and_then(|v| v.first().map(|(n, _)| n.clone()))
+                                    .or_else(|| etw_proc.map(|(n, _)| n))
+                                    .or_else(|| s.top_processes_today.first().map(|(n, _)| n.clone()));
+                                let folder_c = s
+                                    .per_drive_folders_today
+                                    .get(&info.id)
+                                    .and_then(|v| v.first().map(|(f, _)| f.clone()))
+                                    .or_else(|| etw_folder.map(|(f, _)| f))
+                                    .or_else(|| s.top_folders_today.first().map(|(f, _)| f.clone()));
                                 (
                                     s.settings.spike_alert_threshold_gb,
                                     s.settings.spike_alert_cooldown_mins,
                                     s.settings.temp_warning_c,
                                     s.settings.spare_warning_pct,
                                     crate::webhooks::WebhookConfig::from(&s.settings),
-                                    s.top_processes_today.first().map(|(n, _)| n.clone()),
-                                    s.top_folders_today.first().map(|(f, _)| f.clone()),
+                                    proc_c,
+                                    folder_c,
                                 )
                             } else {
                                 (10.0, 30, 70, 15, crate::webhooks::WebhookConfig::from(&Settings::default()), None, None)
@@ -961,22 +1436,37 @@ pub fn poll_smart_cycle(state: &AppState) -> bool {
                 active_drives.push(info);
             }
 
-            let (all_db_drives, aggregated_daily, aggregated_intervals, hourly, temp_hist, alerts, unack_w, unack_c, folders_t, folders_7, folders_30) =
+            let write_source = state
+                .lock()
+                .map(|s| s.write_source)
+                .unwrap_or(crate::etw::WriteSource::Sysinfo);
+
+            let (all_db_drives, aggregated_daily, aggregated_intervals, alerts, unack_w, unack_c, attribution) =
                 if let Ok(ref conn) = conn_res {
                     let d = crate::db::get_drives(conn).unwrap_or_else(|_| active_drives.clone());
+                    let db_per_drive_daily =
+                        crate::db::daily_writes_per_drive(conn, 30).unwrap_or_default();
+                    for (id, daily) in db_per_drive_daily {
+                        per_drive_writes.entry(id).or_insert(daily);
+                    }
                     let agg = crate::db::daily_writes(conn, None, 30).unwrap_or_default();
                     let agg_int = crate::db::get_intervals_24h(conn, None).unwrap_or_default();
-                    let hr = crate::db::hourly_writes(conn, None, 14).unwrap_or_default();
-                    let th = crate::db::temperature_history(conn, None, 30).unwrap_or_default();
                     let al = crate::db::recent_alerts(conn, 200).unwrap_or_default();
                     let (uw, uc) = crate::db::unacknowledged_alert_counts(conn).unwrap_or((0, 0));
-                    let ft = crate::db::top_folders(conn, today, 20).unwrap_or_default();
-                    let f7 = crate::db::top_folders(conn, today - chrono::Duration::days(7), 20).unwrap_or_default();
-                    let f30 = crate::db::top_folders(conn, today - chrono::Duration::days(30), 20).unwrap_or_default();
-                    (d, agg, agg_int, hr, th, al, uw, uc, ft, f7, f30)
+                    let attr = AttributionSnapshot::load(
+                        conn,
+                        &d,
+                        &per_drive_writes,
+                        today,
+                        write_source,
+                    );
+                    (d, agg, agg_int, al, uw, uc, Some(attr))
                 } else {
-                    (active_drives, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, 0, Vec::new(), Vec::new(), Vec::new())
+                    (active_drives, Vec::new(), Vec::new(), Vec::new(), 0, 0, None)
                 };
+
+            // Rebuild ETW volume-to-drive map when drives are refreshed.
+            update_etw_drives(&all_db_drives);
 
             let first_snap = per_drive_snaps.values().next().cloned();
             let active_dev = all_db_drives.first().map(|d| d.device_path.clone());
@@ -995,14 +1485,12 @@ pub fn poll_smart_cycle(state: &AppState) -> bool {
                 s.per_drive_intervals = per_drive_intervals;
                 s.daily_writes = aggregated_daily;
                 s.intervals_24h = aggregated_intervals;
-                s.hourly_writes = hourly;
-                s.temperature_history = temp_hist;
                 s.alerts = alerts;
                 s.unack_warnings = unack_w;
                 s.unack_critical = unack_c;
-                s.top_folders_today = folders_t;
-                s.top_folders_7d = folders_7;
-                s.top_folders_30d = folders_30;
+                if let Some(attr) = attribution {
+                    attr.apply_to_state(&mut s);
+                }
                 if s.latest_smart.is_none() || first_snap.is_some() {
                     s.latest_smart = first_snap;
                 }
@@ -1152,7 +1640,126 @@ pub fn spawn_smart_poller(state: AppState, is_logon_startup: bool) -> std::threa
         .expect("Failed to spawn smart poller thread")
 }
 
-/// Spawns the Process Poller thread. Runs every 30 seconds.
+/// ETW aggregation flush interval: 45 seconds (never per event).
+pub const ETW_FLUSH_INTERVAL_SECS: u64 = 45;
+
+/// ETW diagnostic summary log interval: 60 seconds.
+pub const ETW_DIAG_LOG_INTERVAL_SECS: i64 = 60;
+
+/// Fallback `sysinfo` process I/O polling interval: 30 seconds.
+pub const SYSINFO_POLL_INTERVAL_SECS: u64 = 30;
+
+#[cfg(windows)]
+fn query_is_elevated() -> bool {
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION: u32 = 20;
+
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut std::ffi::c_void,
+            desired_access: u32,
+            token_handle: *mut *mut std::ffi::c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut std::ffi::c_void,
+            token_information_class: u32,
+            token_information: *mut std::ffi::c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+    }
+
+    // SAFETY: Standard Win32 token elevation query on the current process handle.
+    unsafe {
+        let mut token: *mut std::ffi::c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TokenElevation {
+            token_is_elevated: 0,
+        };
+        let mut return_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION,
+            (&mut elevation as *mut TokenElevation).cast(),
+            std::mem::size_of::<TokenElevation>() as u32,
+            &mut return_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation.token_is_elevated != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn query_is_elevated() -> bool {
+    false
+}
+
+fn compute_smart_delta_5m_bytes(conn: &rusqlite::Connection, now_ts: i64) -> u64 {
+    let cutoff = now_ts - crate::etw_diag::STALL_WINDOW_SECS;
+    let Ok(intervals) = crate::db::get_intervals_since(conn, None, cutoff) else {
+        return 0;
+    };
+    intervals
+        .into_iter()
+        .filter(|iv| iv.attribution != "baseline" && iv.attribution != "app not running")
+        .map(|iv| {
+            if iv.delta_gb > 0.0 && iv.delta_gb.is_finite() {
+                (iv.delta_gb * crate::analytics::BYTES_PER_GB).round() as u64
+            } else {
+                0
+            }
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+fn update_etw_stalled_state(
+    conn: &rusqlite::Connection,
+    state: &AppState,
+    etw_running: bool,
+    now_ts: i64,
+    etw_start_ts: i64,
+) {
+    let stalled = if etw_running {
+        let quiet_secs = crate::etw_diag::seconds_since_last_attributed_write(now_ts, etw_start_ts);
+        let measured_5m = if quiet_secs >= crate::etw_diag::STALL_WINDOW_SECS {
+            0
+        } else {
+            1
+        };
+        let smart_delta_5m = compute_smart_delta_5m_bytes(conn, now_ts);
+        crate::etw_diag::is_etw_stalled(true, measured_5m, smart_delta_5m)
+    } else {
+        false
+    };
+
+    if let Ok(mut s) = state.lock()
+        && s.etw_stalled != stalled
+    {
+        s.etw_stalled = stalled;
+        s.mark_data_changed();
+    }
+}
+
+/// Spawns the Process / ETW Attribution Poller thread.
+///
+/// Attempts to start real-time ETW tracking (`EstusTrace`) first. When active, flushes
+/// measured per-drive logical bytes to SQLite every 45 seconds without scaling.
+/// When ETW cannot start (e.g. non-elevated), records raw `sysinfo` I/O deltas only
+/// (never scaled to SMART GB and never written to `folder_writes_daily`).
 pub fn spawn_procs_poller(state: AppState) -> std::thread::JoinHandle<()> {
     if PROCS_POLLER_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1170,80 +1777,206 @@ pub fn spawn_procs_poller(state: AppState) -> std::thread::JoinHandle<()> {
             struct Guard;
             impl Drop for Guard {
                 fn drop(&mut self) {
+                    if is_etw_running()
+                        && let Ok(conn) = crate::db::init_db()
+                    {
+                        let _ = flush_active_etw(&conn);
+                    }
+                    stop_active_etw();
                     PROCS_POLLER_RUNNING.store(false, Ordering::SeqCst);
                 }
             }
             let _guard = Guard;
 
-            let mut collector = crate::procs::ProcCollector::new();
-            let mut accumulated_deltas: std::collections::HashMap<String, u64> =
-                std::collections::HashMap::new();
+            // Record elevation status before attempting ETW start.
+            crate::etw_diag::set_elevated(query_is_elevated());
+
+            // Gather known drives for ETW volume-to-drive mapping.
+            let drives = state
+                .lock()
+                .map(|s| s.detected_drives.clone())
+                .unwrap_or_default();
+            let drives = if drives.is_empty() {
+                crate::db::init_db()
+                    .and_then(|conn| crate::db::get_drives(&conn))
+                    .unwrap_or_default()
+            } else {
+                drives
+            };
+
+            let etw_active = match crate::etw::EtwTracker::start_with_drives(&drives) {
+                Ok(tracker) => {
+                    if let Ok(mut slot) = ACTIVE_ETW.lock() {
+                        *slot = Some(tracker);
+                    }
+                    crate::etw_diag::set_logman_active(crate::etw::is_session_listed_in_logman());
+                    if let Ok(mut s) = state.lock() {
+                        s.write_source = crate::etw::WriteSource::Etw;
+                        s.etw_fallback_reason = None;
+                        s.etw_stalled = false;
+                        s.mark_data_changed();
+                    }
+                    crate::logger::log_info("ETW tracker active (EstusTrace)");
+                    true
+                }
+                Err(e) => {
+                    let reason = e.to_string();
+                    crate::etw_diag::set_logman_active(false);
+                    crate::logger::log_error(&format!(
+                        "ETW tracker unavailable, falling back to sysinfo raw I/O deltas: {reason}"
+                    ));
+                    if let Ok(mut s) = state.lock() {
+                        s.write_source = crate::etw::WriteSource::Sysinfo;
+                        s.etw_fallback_reason = Some(reason);
+                        s.etw_stalled = false;
+                        s.mark_data_changed();
+                    }
+                    false
+                }
+            };
+
+            let mut collector = if etw_active {
+                None
+            } else {
+                Some(crate::procs::ProcCollector::new())
+            };
+            let poll_secs = if etw_active {
+                ETW_FLUSH_INTERVAL_SECS
+            } else {
+                SYSINFO_POLL_INTERVAL_SECS
+            };
+            let etw_start_ts = chrono::Utc::now().timestamp();
+            let mut last_seen_date = current_local_date();
+            let mut last_wall_ts = etw_start_ts;
+            let mut last_diag_log_ts = etw_start_ts;
 
             loop {
-                for _ in 0..30 {
+                for _ in 0..poll_secs {
                     if let Ok(s) = state.lock()
-                        && s.should_quit {
-                            return;
-                        }
+                        && s.should_quit
+                    {
+                        return;
+                    }
                     std::thread::sleep(Duration::from_secs(1));
+
+                    let now_wall_ts = chrono::Utc::now().timestamp();
+                    let wall_delta = now_wall_ts - last_wall_ts;
+                    last_wall_ts = now_wall_ts;
+
+                    if wall_delta > WALL_JUMP_WAKE_THRESHOLD_SECS {
+                        crate::logger::log_info(&format!(
+                            "System resume from sleep/hibernate detected (wall jump: {}s); taking immediate SMART snapshot",
+                            wall_delta
+                        ));
+                        poll_smart_cycle(&state);
+                        let new_date = current_local_date();
+                        if new_date != last_seen_date {
+                            crate::logger::log_info(&format!(
+                                "Local midnight rollover detected: {last_seen_date} -> {new_date}; refreshing dashboard & alert counters"
+                            ));
+                            last_seen_date = new_date;
+                        }
+                        refresh_daily_dashboard_state(&state);
+                    }
+
+                    if now_wall_ts - last_diag_log_ts >= ETW_DIAG_LOG_INTERVAL_SECS {
+                        last_diag_log_ts = now_wall_ts;
+                        if etw_active {
+                            crate::etw_diag::set_logman_active(
+                                crate::etw::is_session_listed_in_logman(),
+                            );
+                        }
+                        let diag_snap = crate::etw_diag::snapshot();
+                        crate::logger::log_info(&crate::etw_diag::format_summary_line(&diag_snap));
+                        if let Ok(conn) = crate::db::init_db() {
+                            update_etw_stalled_state(
+                                &conn,
+                                &state,
+                                etw_active && is_etw_running(),
+                                now_wall_ts,
+                                etw_start_ts,
+                            );
+                        }
+                    }
                 }
 
                 if let Ok(s) = state.lock()
-                    && s.should_quit {
-                        return;
-                    }
-
-                let raw_deltas = collector.poll_deltas();
-                for (name, bytes) in raw_deltas {
-                    *accumulated_deltas.entry(name).or_insert(0) += bytes;
+                    && s.should_quit
+                {
+                    return;
                 }
 
-                let ssd_delta_opt = if let Ok(mut s) = state.lock() {
-                    s.latest_ssd_delta_bytes.take()
-                } else {
-                    None
-                };
+                let current_date = current_local_date();
+                if current_date != last_seen_date {
+                    crate::logger::log_info(&format!(
+                        "Local midnight rollover detected: {last_seen_date} -> {current_date}; refreshing dashboard & alert counters"
+                    ));
+                    if etw_active
+                        && let Ok(conn) = crate::db::init_db()
+                    {
+                        let _ = flush_active_etw(&conn);
+                    }
+                    last_seen_date = current_date;
+                    poll_smart_cycle(&state);
+                    refresh_daily_dashboard_state(&state);
+                }
 
-                if let Some(ssd_delta) = ssd_delta_opt {
-                    let acc_vec: Vec<(String, u64)> = accumulated_deltas.drain().collect();
-                    let deltas = crate::procs::normalize_process_deltas(&acc_vec, ssd_delta);
+                if etw_active {
+                    // Flush measured per-drive ETW logical bytes every 45s (NO scaling!).
+                    if let Ok(mut s) = state.lock() {
+                        s.latest_ssd_delta_bytes.take();
+                    }
+                    if let Ok(conn) = crate::db::init_db() {
+                        let _ = flush_active_etw(&conn);
+                        refresh_daily_dashboard_state_with_conn(&conn, &state);
+                        update_etw_stalled_state(
+                            &conn,
+                            &state,
+                            is_etw_running(),
+                            chrono::Utc::now().timestamp(),
+                            etw_start_ts,
+                        );
+
+                        let today = current_local_date();
+                        let today_bytes = state
+                            .lock()
+                            .ok()
+                            .and_then(|s| {
+                                s.daily_writes
+                                    .iter()
+                                    .find(|dw| dw.date == today)
+                                    .map(|dw| dw.total_bytes())
+                            })
+                            .unwrap_or(0);
+                        let _ = check_and_send_alert(&state, today_bytes, today);
+                    }
+                } else {
+                    // Fallback: record raw sysinfo process I/O deltas ONLY (never scaled to SMART GB,
+                    // never claiming physical disk writes, and never populating folder_writes_daily).
+                    let raw_deltas = collector
+                        .as_mut()
+                        .map(|c| c.poll_deltas())
+                        .unwrap_or_default();
                     let now_ts = chrono::Utc::now().timestamp();
 
                     if let Ok(conn) = crate::db::init_db() {
-                        if !deltas.is_empty() {
-                            let _ = crate::db::insert_process_deltas(&conn, now_ts, &deltas);
+                        if !raw_deltas.is_empty() {
+                            let _ = crate::db::insert_process_deltas(&conn, now_ts, &raw_deltas);
                         }
+                        refresh_daily_dashboard_state_with_conn(&conn, &state);
 
-                        let daily = crate::db::daily_writes(&conn, None, 30).unwrap_or_default();
-                        let today = Local::now().date_naive();
-                        let today_start_ts = today
-                            .and_hms_opt(0, 0, 0)
-                            .and_then(|t| t.and_local_timezone(Local).single())
-                            .map(|dt| dt.timestamp())
-                            .unwrap_or(now_ts - 86_400);
-
-                        let top_today =
-                            crate::db::top_processes(&conn, today_start_ts, 10).unwrap_or_default();
-                        let top_7d =
-                            crate::db::top_processes(&conn, now_ts - 7 * 86_400, 10).unwrap_or_default();
-                        let top_30d =
-                            crate::db::top_processes(&conn, now_ts - 30 * 86_400, 10).unwrap_or_default();
-
-                        let today_bytes = daily
-                            .iter()
-                            .find(|dw| dw.date == today)
-                            .map(|dw| dw.total_bytes())
+                        let today = current_local_date();
+                        let today_bytes = state
+                            .lock()
+                            .ok()
+                            .and_then(|s| {
+                                s.daily_writes
+                                    .iter()
+                                    .find(|dw| dw.date == today)
+                                    .map(|dw| dw.total_bytes())
+                            })
                             .unwrap_or(0);
-
                         let _ = check_and_send_alert(&state, today_bytes, today);
-
-                        if let Ok(mut s) = state.lock() {
-                            s.daily_writes = daily;
-                            s.top_processes_today = top_today;
-                            s.top_processes_7d = top_7d;
-                            s.top_processes_30d = top_30d;
-                            s.mark_data_changed();
-                        }
                     }
                 }
             }
@@ -1333,6 +2066,22 @@ mod tests {
         assert_eq!(state.selected_drive_id, None);
         assert!(state.per_drive_snapshots.is_empty());
         assert!(state.per_drive_intervals.is_empty());
+        assert!(state.per_drive_processes_today.is_empty());
+        assert!(state.per_drive_processes_7d.is_empty());
+        assert!(state.per_drive_processes_30d.is_empty());
+        assert!(state.per_drive_folders_today.is_empty());
+        assert!(state.per_drive_folders_7d.is_empty());
+        assert!(state.per_drive_folders_30d.is_empty());
+        assert!(state.all_processes_today.is_empty());
+        assert!(state.all_processes_7d.is_empty());
+        assert!(state.all_processes_30d.is_empty());
+        assert!(state.all_folders_today.is_empty());
+        assert!(state.all_folders_7d.is_empty());
+        assert!(state.all_folders_30d.is_empty());
+        assert!(state.per_drive_coverage.is_empty());
+        assert!(state.per_drive_unattributed_bytes.is_empty());
+        assert!(state.per_drive_hourly_writes.is_empty());
+        assert!(state.per_drive_temperature_history.is_empty());
         assert!(state.latest_smart.is_none());
         assert!(state.smart_error.is_none());
         assert!(state.daily_writes.is_empty());
@@ -1552,5 +2301,88 @@ mod tests {
         assert!(loaded.webhook_spikes);
         assert!(loaded.webhook_health);
         assert!(!loaded.webhook_daily_summary);
+    }
+
+    #[test]
+    fn test_current_local_date_matches_chrono() {
+        assert_eq!(current_local_date(), Local::now().date_naive());
+    }
+
+    #[test]
+    fn test_seconds_until_next_local_midnight_bounds() {
+        let now = Local::now();
+        let secs = seconds_until_next_local_midnight(now);
+        // Must be non-negative and at most 25 hours (DST fall-back transition).
+        assert!((0..=90_000).contains(&secs), "unexpected seconds: {secs}");
+
+        let noon_naive = NaiveDate::from_ymd_opt(2026, 6, 15)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        if let Some(noon) = noon_naive.and_local_timezone(Local).single() {
+            let secs_noon = seconds_until_next_local_midnight(noon);
+            assert_eq!(secs_noon, 12 * 3600);
+        }
+
+        let late_naive = NaiveDate::from_ymd_opt(2026, 6, 15)
+            .unwrap()
+            .and_hms_opt(23, 59, 30)
+            .unwrap();
+        if let Some(late) = late_naive.and_local_timezone(Local).single() {
+            let secs_late = seconds_until_next_local_midnight(late);
+            assert_eq!(secs_late, 30);
+        }
+    }
+
+    #[test]
+    fn test_format_time_until_midnight_formatting() {
+        let noon_naive = NaiveDate::from_ymd_opt(2026, 6, 15)
+            .unwrap()
+            .and_hms_opt(19, 37, 50)
+            .unwrap();
+        if let Some(dt) = noon_naive.and_local_timezone(Local).single() {
+            let formatted = format_time_until_midnight(dt);
+            assert_eq!(formatted, "next daily reset at 00:00 (in 4h 22m)");
+        }
+
+        let almost_naive = NaiveDate::from_ymd_opt(2026, 6, 15)
+            .unwrap()
+            .and_hms_opt(23, 45, 10)
+            .unwrap();
+        if let Some(dt) = almost_naive.and_local_timezone(Local).single() {
+            let formatted = format_time_until_midnight(dt);
+            assert_eq!(formatted, "next daily reset at 00:00 (in 14m)");
+        }
+
+        let live = format_time_until_midnight(Local::now());
+        assert!(live.starts_with("next daily reset at 00:00 (in "));
+        assert!(live.ends_with(')'));
+    }
+
+    #[test]
+    fn test_compute_coverage_and_unattributed() {
+        // Zero SMART delta returns (None, 0) regardless of measured bytes.
+        assert_eq!(compute_coverage_and_unattributed(0, 0), (None, 0));
+        assert_eq!(compute_coverage_and_unattributed(500, 0), (None, 0));
+
+        // Partial attribution.
+        let (ratio, unattributed) = compute_coverage_and_unattributed(250, 1_000);
+        assert!((ratio.unwrap() - 0.25).abs() < 1e-9);
+        assert_eq!(unattributed, 750);
+
+        // Exact attribution.
+        let (ratio, unattributed) = compute_coverage_and_unattributed(1_000, 1_000);
+        assert!((ratio.unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(unattributed, 0);
+
+        // Measured > SMART delta (e.g. write caching / dedup / compression): unattributed saturates at 0.
+        let (ratio, unattributed) = compute_coverage_and_unattributed(1_500, 1_000);
+        assert!((ratio.unwrap() - 1.5).abs() < 1e-9);
+        assert_eq!(unattributed, 0);
+
+        // Zero measured with positive SMART delta.
+        let (ratio, unattributed) = compute_coverage_and_unattributed(0, 2_048);
+        assert!((ratio.unwrap() - 0.0).abs() < 1e-9);
+        assert_eq!(unattributed, 2_048);
     }
 }

@@ -769,6 +769,7 @@ fn render_general_card(
             let is_healthy = snap.autostart_status.exists
                 && snap.autostart_status.enabled
                 && snap.autostart_status.matches_current_exe
+                && snap.autostart_status.matches_arguments
                 && !snap.autostart_status.has_battery_restrictions;
             if is_healthy {
                 theme::badge(ui, theme, "Autostart healthy", theme.health_green);
@@ -961,6 +962,18 @@ fn render_general_card(
             "Stored exe path",
             st.stored_exe_path.as_deref().unwrap_or("None"),
             theme.text_primary,
+            true,
+        );
+        render_kv_row(
+            ui,
+            theme,
+            "Stored arguments",
+            st.stored_arguments.as_deref().unwrap_or("None (missing)"),
+            if st.matches_arguments {
+                theme.health_green
+            } else {
+                theme.health_red
+            },
             true,
         );
         render_kv_row(
